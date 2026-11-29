@@ -173,7 +173,7 @@ export function readyForHandoff(p:StudioProject): {ready:boolean; warnings:strin
 export function toHandoff(p:StudioProject) {
   return { schema: INTERNAL.handoffSchema, createdAt: now(), projectId: p.id, title: p.brief.title, genre: p.brief.genre, audience: p.brief.audience, originalText: p.brief.originalText, output: { ratio: p.brief.aspectRatio },
     scenes: p.scenes.map(s=> ({ id:s.id,title:s.title,narration:s.narration,visual:s.visual,durationSec:s.durationSec,mood:s.mood||'',effects:s.effects||null,asset:s.assetId? p.assets.find(a=>a.id===s.assetId)?.relativePath || null:null })),
-    assembly: p.assembly, media: p.assets.map(a=>({id:a.id,kind:a.kind,path:a.relativePath,name:a.name})), note: 'NUNI 제작 패키지입니다. 기존 knhanul/dubbing의 native project.json과는 다른 중간 교환 규격이며, 직접 열기 변환 어댑터는 후속 구현이 필요합니다.' };
+    assembly: p.assembly, media: p.assets.map(a=>({id:a.id,kind:a.kind,path:a.relativePath,name:a.name})), note: 'GOMO 제작 패키지입니다. 기존 knhanul/dubbing의 native project.json과는 다른 중간 교환 규격이며, 직접 열기 변환 어댑터는 후속 구현이 필요합니다.' };
 }
 
 /** 타임라인의 한 장면 구간 (편집안 클립 1개) */

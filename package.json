@@ -1,10 +1,10 @@
 {
-  "name": "nuni-creation-studio",
+  "name": "gomo-creation-studio",
   "private": true,
   "version": "0.1.0",
-  "description": "누니 미디어공방 — 누니 창작실 (AI 콘텐츠 기획 및 미디어 제작)",
+  "description": "\uace0\ubaa8 \ubbf8\ub514\uc5b4\uacf5\ubc29 \u2014 \uace0\ubaa8 \ucc3d\uc791\uc2e4 (AI \ucf58\ud150\uce20 \uae30\ud68d \ubc0f \ubbf8\ub514\uc5b4 \uc81c\uc791)",
   "main": "./out/main/index.js",
-  "author": "NUNI Media Workshop",
+  "author": "GOMO Media Workshop",
   "license": "MIT",
   "scripts": {
     "dev": "electron-vite dev",
@@ -46,7 +46,7 @@
   },
   "build": {
     "appId": "com.gomoworkshop.creator",
-    "productName": "누니 창작실",
+    "productName": "\uace0\ubaa8 \ucc3d\uc791\uc2e4",
     "directories": {
       "output": "release"
     },
