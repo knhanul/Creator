@@ -6,7 +6,7 @@ import { INTERNAL, BRAND } from '../shared/brand';
 declare const __APP_VERSION__: string | undefined;
 /** 화면에 보이는 버전: package.json 의 버전 (브랜드 이름을 바꿔도 같게) */
 const appVersion=()=>typeof __APP_VERSION__==='string'?__APP_VERSION__:app.getVersion();
-import { archiveProject, cleanupEmptyDrafts, createProject, discardDraftIfEmpty, exportFolder, importAssets, importProject, listProjects, projectDir, readProject, resolveAssetPath, revealAsset, saveGeneratedImageAsset, saveGeneratedMediaAsset, saveProject } from './storage';
+import { archiveProject, buildProjectReferenceSheets, cleanupEmptyDrafts, createProject, discardDraftIfEmpty, exportFolder, importAssetFilePaths, importAssets, importProject, listProjects, listRecentDownloads, projectDir, readProject, resolveAssetPath, revealAsset, revealReferenceSheet, saveGeneratedImageAsset, saveGeneratedMediaAsset, saveProject, saveReferenceSheetFiles } from './storage';
 import { geminiAdapter } from './gemini/adapter';
 import { pipeClient } from './gemini/pipe-client';
 import { GeminiJobQueue } from './gemini/job-queue.mjs';
@@ -35,8 +35,12 @@ function registerHandlers(){
   ipcMain.handle('projects:discard-draft',async(_event,id:string)=>discardDraftIfEmpty(id));
   ipcMain.handle('projects:export',async(_event,id:string)=>exportFolder(id));
   ipcMain.handle('projects:import',async()=>importProject());
-  ipcMain.handle('assets:import',async(_event,id:string,targetSceneId?:string)=>importAssets(id,targetSceneId?String(targetSceneId):undefined));
+  ipcMain.handle('assets:import',async(_event,id:string,targetSceneId?:string,expectedKind?:'image'|'video'|'audio')=>importAssets(id,targetSceneId?String(targetSceneId):undefined,expectedKind));
+  ipcMain.handle('assets:import-file-paths',async(_event,id:string,filePaths:string[],targetSceneId?:string)=>importAssetFilePaths(String(id),Array.isArray(filePaths)?filePaths.map(String):[],targetSceneId?String(targetSceneId):undefined));
+  ipcMain.handle('assets:recent-downloads',async(_event,id:string,sceneId?:string,kind?:'image'|'video'|'audio')=>listRecentDownloads(String(id),{sceneId:sceneId?String(sceneId):undefined,kind}));
   ipcMain.handle('assets:reveal',async(_event,id:string,assetId:string)=>revealAsset(id,assetId));
+  ipcMain.handle('assets:reveal-sheet',async(_event,id:string,sheetId:string)=>revealReferenceSheet(String(id),String(sheetId)));
+  ipcMain.handle('assets:build-reference-sheets',async(_event,id:string,options?:{force?:boolean;mode?:'auto'|'split'|'selected'|'quality';prioritySceneIds?:string[]})=>buildProjectReferenceSheets(String(id),options));
   ipcMain.handle('clipboard:write',async(_event,text:string)=>clipboard.writeText(String(text)));
   ipcMain.handle('sources:providers',async()=>sourceService.listProviders());
   ipcMain.handle('sources:search',async(_event,query)=>sourceService.search(query));
@@ -84,7 +88,7 @@ function registerHandlers(){
   ipcMain.handle('gemini:image:start',async(_event,projectId:string,sceneId:string)=>analysis.startImage(String(projectId),String(sceneId)));
   ipcMain.handle('gemini:image:latest',async(_event,projectId:string,sceneId?:string)=>jobQueue.latest(String(projectId),'image',sceneId?String(sceneId):undefined)||null);
   ipcMain.handle('gemini:image:list',async(_event,projectId:string)=>jobQueue.list().filter((j:GeminiJobRecord)=>j.projectId===String(projectId)&&j.kind==='image'));
-  ipcMain.handle('gemini:video:start',async(_event,projectId:string,sceneId:string,options?:{useReferenceImage?:boolean})=>{const r=await analysis.startVideo(String(projectId),String(sceneId),options&&typeof options==='object'?{useReferenceImage:!!options.useReferenceImage}:undefined);return r.job?{...r,job:jobForRenderer(r.job)}:r;});
+  ipcMain.handle('gemini:video:start',async(_event,projectId:string,sceneId:string,options?:import('../shared/types').VideoStartOptions)=>{const r=await analysis.startVideo(String(projectId),String(sceneId),options&&typeof options==='object'?options:undefined);return r.job?{...r,job:jobForRenderer(r.job)}:r;});
   ipcMain.handle('gemini:video:latest',async(_event,projectId:string,sceneId?:string)=>{const j=jobQueue.latest(String(projectId),'video',sceneId?String(sceneId):undefined);return j?jobForRenderer(j):null;});
   ipcMain.handle('gemini:video:list',async(_event,projectId:string)=>jobQueue.list().filter((j:GeminiJobRecord)=>j.projectId===String(projectId)&&j.kind==='video').map(jobForRenderer));
   ipcMain.handle('gemini:music:start',async(_event,projectId:string)=>analysis.startMusic(String(projectId)));
@@ -98,9 +102,15 @@ let analysis: AnalysisService;
 /** 바뀐 작업만 renderer에 알림 (모달을 닫아도 main의 큐가 상태를 계속 보관) */
 const lastBroadcast=new Map<string,string>();
 function jobForRenderer(job:GeminiJobRecord):GeminiJobRecord{
-  if(!job.referenceImage?.dataUrl)return job;
-  const {dataUrl:_omit,...meta}=job.referenceImage;
-  return {...job,referenceImage:{...meta,dataUrl:''}};
+  let next=job;
+  if(next.referenceImage?.dataUrl){
+    const {dataUrl:_omit,...meta}=next.referenceImage;
+    next={...next,referenceImage:{...meta,dataUrl:''}};
+  }
+  if(Array.isArray(next.attachments)&&next.attachments.length){
+    next={...next,attachments:next.attachments.map(({dataUrl:_omit,...meta})=>({...meta,dataUrl:''}))};
+  }
+  return next;
 }
 function broadcastJobs(){
   if(!win||win.isDestroyed())return;
@@ -112,7 +122,7 @@ function broadcastJobs(){
 }
 function setupGeminiAutomation(){
   analysis=createAnalysisService({
-    queue: jobQueue, adapter: geminiAdapter, readProject, saveProject, saveGeneratedImageAsset, saveGeneratedMediaAsset,
+    queue: jobQueue, adapter: geminiAdapter, readProject, saveProject, saveGeneratedImageAsset, saveGeneratedMediaAsset, saveReferenceSheetFiles,
     async readAssetBuffer(projectId, relativePath){
       return readFile(resolveAssetPath(projectId, relativePath));
     },
@@ -155,7 +165,7 @@ app.whenReady().then(async()=>{
     try {
       const url=new URL(req.url);if(url.hostname!=='media')return new Response('Not found',{status:404});
       const [projectId,assetId]=url.pathname.split('/').filter(Boolean);
-      const p=await readProject(projectId);const a=p.assets.find(a=>a.id===assetId);
+      const p=await readProject(projectId);const a=p.assets.find(a=>a.id===assetId)||(p.referenceSheets||[]).find(s=>s.id===assetId);
       if(!a)return new Response('Not found',{status:404});
       const file=resolveAssetPath(projectId,a.relativePath);return net.fetch(pathToFileURL(file).toString());
     }catch{return new Response('Not found',{status:404});}

@@ -111,6 +111,7 @@ export class GeminiJobQueue {
       executable,
       prompt: input.prompt,
       ...(input.referenceImage ? { referenceImage: input.referenceImage } : {}),
+      ...(Array.isArray(input.attachments) && input.attachments.length ? { attachments: input.attachments } : {}),
       state: executable ? 'queued' : 'failed',
       createdAt: now,
       updatedAt: now,
@@ -265,6 +266,24 @@ export class GeminiJobQueue {
     job.errorCode = code || 'REMOTE_ERROR';
     job.errorMessage = message || 'Gemini 화면에서 오류가 보고되었습니다.';
     if (partialText) job.resultText = partialText;
+    // 이미지/미디어가 Gemini 화면에 생성되었으나 파일 수집/다운로드만 실패한 상태를 구분
+    const COLLECTION_ONLY_ERRORS = new Set([
+      'IMAGE_DETECT_FAILED',
+      'IMAGE_NOT_DETECTED',
+      'DOWNLOAD_BUTTON_NOT_FOUND',
+      'DOWNLOAD_TIMEOUT',
+      'DOWNLOAD_NOT_STARTED',
+      'DOWNLOAD_FAILED',
+      'DOWNLOAD_PATH_MISSING',
+      'IMAGE_DATA_MISSING',
+      'MEDIA_DETECT_FAILED',
+      'MEDIA_DATA_MISSING',
+      'FILE_NOT_READABLE',
+      'AMBIGUOUS_DOWNLOAD'
+    ]);
+    if (COLLECTION_ONLY_ERRORS.has(job.errorCode)) {
+      job.mediaGeneratedOnGemini = true;
+    }
     job.updatedAt = new Date().toISOString();
     await this.persist();
     return 'applied';

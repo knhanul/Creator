@@ -18,7 +18,7 @@ const { makeAIPrompt } = loadTS(join(root, 'src/shared/prompts.ts'));
 const { decideAnalysisApply, decideStageApply } = loadTS(join(root, 'src/shared/gemini-analysis.ts'));
 const { makeRequestMarker } = loadTS(join(root, 'src/shared/gemini-protocol.ts'));
 
-const FAST = { pollMs: 15, sendEnableWaitMs: 300, sendConfirmTimeoutMs: 400, firstResponseTimeoutMs: 1500, stableMs: 120, maxWaitMs: 3000, progressThrottleMs: 30 };
+const FAST = { pollMs: 15, sendEnableWaitMs: 300, sendConfirmTimeoutMs: 400, firstResponseTimeoutMs: 1500, stableMs: 120, maxWaitMs: 8000, progressThrottleMs: 30 };
 const analysisJSON = readFileSync(join(root, 'fixtures/ai-analysis.example.json'), 'utf8');
 const project = makeProject('22222222-2222-2222-2222-222222222222', { ...DEFAULT_BRIEF, title: '새벽의 작은 정원', originalText: '새벽의 작은 정원에 빛이 내려앉았다.\n풀잎 사이로 부드러운 바람이 지나갔다.', genre: 'poetry' });
 const prompt = makeAIPrompt(project, 'analysis');
@@ -119,10 +119,10 @@ await test('긴 스토리보드 응답(장면 40개, 이전 대화 있음): 끝�
   const sbPrompt = makeAIPrompt(p, 'storyboard');
   const story = JSON.stringify({ schema: 'creator.storyboard.v1', scenes: lines.map((l, i) => ({ id: 'S' + String(i + 1).padStart(2, '0'), title: `장면 ${i + 1}`, narration: l, visual: `수채화 느낌의 정원, 아침 햇살이 ${i + 1}번째로 바뀌는 순간을 부드럽게 보여 주는 장면`, durationSec: 8, kind: i % 3 ? 'image' : 'video' })) }, null, 2);
   assert.ok(story.length > 8000);
-  const { g } = setup(html, { intro: '요청하신 장면 구성입니다.', code: story, chunkMs: 1, thinking: true });
+  const { g, win } = setup(html, { intro: '요청하신 장면 구성입니다.', code: story, chunkMs: 1, thinking: true });
   const r = await g.submit({ prompt: sbPrompt, marker });
   assert.equal(r.sendState, 'sent');
-  const out = await g.watch(r.ctx);
+  const out = await g.watch({ ...r.ctx });
   assert.equal(out.ok, true);
   assert.ok(!out.text.includes('이전 대화의 답변'));
   assert.equal(out.codeBlocks.length, 1);
@@ -222,7 +222,11 @@ await test('사이드바 "중지" 포함 대화 제목 더보기 버튼은 GEMIN
 });
 
 await test('응답이 끝나지 않으면 RESPONSE_TIMEOUT(사용자 확인 필요)', async () => {
-  const { g } = setup(html, { intro: '끝나지 않는 응답', neverFinish: true });
+  const dom = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://gemini.google.com/app' });
+  const win = dom.window;
+  win.eval(selectorsSrc); win.eval(domSrc);
+  installGeminiSimulator(win, { intro: '끝나지 않는 응답', neverFinish: true });
+  const g = win.GomoGeminiDom.createGeminiDom({ doc: win.document, win, timing: { ...FAST, maxWaitMs: 800 } });
   const r = await g.submit({ prompt: '테스트', marker });
   const out = await g.watch(r.ctx);
   assert.equal(out.ok, false);

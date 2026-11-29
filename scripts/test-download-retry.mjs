@@ -218,5 +218,120 @@ await test('collectMedia: 표식 질문이 없으면(allowLatest 아님) 다른 
   assert.equal(latest.ok, true); assert.equal(latest.isolation, 'latest'); assert.equal(clicks, 1);
 });
 
+await test('동시에 여러 다운로드가 완료되면 엉뚱한 파일을 자동 연결하지 않고 AMBIGUOUS_DOWNLOAD(확인 필요)로 멈춤', async () => {
+  const bg = background(() => ({ ok: true, protocol: 2 }));
+  // complete 이벤트 전에 2개의 다운로드가 동시에 완료된 경합 상황
+  bg.download('C:\\d\\img_one.png');
+  bg.download('C:\\d\\img_two.png');
+  await wait(45);
+  bg.contentEvent(completeEvent);
+  const err = await bg.next('ERROR');
+  assert.equal(err.payload.code, 'AMBIGUOUS_DOWNLOAD');
+  assert.equal(err.payload.needsUser, true);
+});
+
+await test('1MB 초과 다중 첨부: ATTACHMENT_CHUNK_REQUEST 조각들을 조립·체크섬 검증 후 SUBMIT_PROMPT로 전달', async () => {
+  let receivedSubmit = null;
+  const bg = background((msg) => {
+    if (msg.type === 'SUBMIT_PROMPT') {
+      receivedSubmit = msg;
+      return { success: true, sendState: 'sent', evidence: 'user-query' };
+    }
+    return { ok: true, protocol: 2 };
+  });
+  const part1 = 'data:image/png;base64,AAAA';
+  const part2 = 'BBBBCCCC';
+  const fullDataUrl = part1 + part2;
+  const { attachmentChecksum } = loadTS(join(root, 'src/main/gemini/adapter.ts'));
+  const checksum = attachmentChecksum(fullDataUrl);
+
+  bg.send({
+    protocolVersion: 1,
+    requestId: 'chk-1',
+    jobId: 'job-chunk-1',
+    projectId: 'proj-1',
+    sceneId: 'S02',
+    type: 'ATTACHMENT_CHUNK_REQUEST',
+    timestamp: new Date().toISOString(),
+    payload: {
+      jobId: 'job-chunk-1',
+      projectId: 'proj-1',
+      sceneId: 'S02',
+      attachmentIndex: 0,
+      totalAttachments: 1,
+      chunkIndex: 0,
+      totalChunks: 2,
+      chunkData: part1,
+      name: 'STYLE_SHEET_01.png',
+      mimeType: 'image/png',
+      role: 'style-sheet',
+      checksum
+    }
+  });
+  const r1 = await bg.next('ATTACHMENT_CHUNK_RESULT');
+  assert.equal(r1.payload.ok, true);
+  assert.equal(r1.payload.assembled, false);
+  bg.toHost.length = 0;
+
+  bg.send({
+    protocolVersion: 1,
+    requestId: 'chk-2',
+    jobId: 'job-chunk-1',
+    projectId: 'proj-1',
+    sceneId: 'S02',
+    type: 'ATTACHMENT_CHUNK_REQUEST',
+    timestamp: new Date().toISOString(),
+    payload: {
+      jobId: 'job-chunk-1',
+      projectId: 'proj-1',
+      sceneId: 'S02',
+      attachmentIndex: 0,
+      totalAttachments: 1,
+      chunkIndex: 1,
+      totalChunks: 2,
+      chunkData: part2,
+      name: 'STYLE_SHEET_01.png',
+      mimeType: 'image/png',
+      role: 'style-sheet',
+      checksum
+    }
+  });
+  const r2 = await bg.next('ATTACHMENT_CHUNK_RESULT');
+  assert.equal(r2.payload.ok, true);
+  assert.equal(r2.payload.assembled, true);
+  bg.toHost.length = 0;
+
+  bg.send({
+    protocolVersion: 1,
+    requestId: 'req-chunk-submit',
+    jobId: 'job-chunk-1',
+    projectId: 'proj-1',
+    sceneId: 'S02',
+    type: 'PROMPT_SUBMIT_REQUEST',
+    timestamp: new Date().toISOString(),
+    payload: {
+      jobId: 'job-chunk-1',
+      projectId: 'proj-1',
+      sceneId: 'S02',
+      stage: 'video',
+      prompt: 'Video prompt with chunked attachments',
+      marker,
+      chunkedAttachments: [{
+        role: 'style-sheet',
+        name: 'STYLE_SHEET_01.png',
+        mimeType: 'image/png',
+        checksum,
+        order: 1
+      }]
+    }
+  });
+  const subRes = await bg.next('PROMPT_SUBMIT_RESULT');
+  assert.equal(subRes.payload.success, true);
+  assert.ok(receivedSubmit && Array.isArray(receivedSubmit.attachments));
+  assert.equal(receivedSubmit.attachments.length, 1);
+  assert.equal(receivedSubmit.attachments[0].dataUrl, fullDataUrl);
+  assert.equal(receivedSubmit.attachments[0].name, 'STYLE_SHEET_01.png');
+});
+
 console.log(`${checks} download-retry checks passed`);
 process.exit(process.exitCode || 0);

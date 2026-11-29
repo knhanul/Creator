@@ -6,7 +6,7 @@
  *
  * 의존성을 주입받으므로 Electron 없이 mock으로 테스트할 수 있습니다(scripts/test-gemini-automation.mjs).
  */
-import type { AIStage, AssetKind, GeminiAnalysisStartResult, GeminiJobKind, GeminiJobRecord, MediaAsset, ReferenceImagePayload, StudioProject } from '../../shared/types';
+import type { AIStage, AssetKind, GeminiAnalysisStartResult, GeminiAttachmentPayload, GeminiJobKind, GeminiJobRecord, MediaAsset, ReferenceImagePayload, ReferenceSheetRecord, StudioProject, VideoStartOptions } from '../../shared/types';
 import type { ProtocolMessage } from '../../shared/gemini-protocol';
 import type { JobResult, ProviderStatus } from './adapter';
 import { makeAIPrompt } from '../../shared/prompts';
@@ -19,8 +19,9 @@ import {
   makeMusicGenerationPrompt,
   makeVideoGenerationPrompt
 } from '../../shared/gemini-analysis';
-import { planMediaBatch } from '../../shared/media-batch';
+import { inspectImagePass, planMediaBatch } from '../../shared/media-batch';
 import { findSceneReferenceImage } from '../../shared/reference-image';
+import { buildVideoAttachmentsForScene, type DecodeRgbaFn } from './contact-sheet';
 import { makeSourceLookupPrompt, normalizeSourceQuery, type SourceLookupQuery } from '../../shared/gemini-source';
 
 /** GeminiJobQueue(job-queue.mjs) 중 이 서비스가 쓰는 부분 */
@@ -29,7 +30,7 @@ export interface QueueLike {
   get(jobId: string): GeminiJobRecord | undefined;
   findActive(projectId: string, kind: string, sceneId?: string): GeminiJobRecord | undefined;
   latest(projectId: string, kind?: string, sceneId?: string): GeminiJobRecord | undefined;
-  enqueue(input: { projectId: string; kind: GeminiJobKind; prompt: string; sceneId?: string; referenceImage?: ReferenceImagePayload }): Promise<GeminiJobRecord>;
+  enqueue(input: { projectId: string; kind: GeminiJobKind; prompt: string; sceneId?: string; referenceImage?: ReferenceImagePayload; attachments?: GeminiAttachmentPayload[] }): Promise<GeminiJobRecord>;
   tick(provider: { submit(job: GeminiJobRecord): Promise<JobResult> }): Promise<void>;
   onResponse(
     jobId: string,
@@ -58,7 +59,7 @@ export interface QueueLike {
 }
 export interface AdapterLike {
   getStatus(): Promise<ProviderStatus>;
-  submitPrompt(job: { jobId: string; requestId: string; projectId: string; sceneId?: string; stage: string; prompt: string; referenceImage?: ReferenceImagePayload }): Promise<JobResult>;
+  submitPrompt(job: { jobId: string; requestId: string; projectId: string; sceneId?: string; stage: string; prompt: string; referenceImage?: ReferenceImagePayload; attachments?: GeminiAttachmentPayload[] }): Promise<JobResult>;
   requestResult(job: { jobId: string; requestId: string; projectId: string; sceneId?: string; stage?: string }): Promise<{ ok: boolean; message: string }>;
 }
 export interface AnalysisServiceDeps {
@@ -84,6 +85,10 @@ export interface AnalysisServiceDeps {
   readAssetBuffer?(projectId: string, relativePath: string): Promise<Buffer>;
   /** Native Messaging 1MB 한도에 맞게 기준 이미지를 인코딩 */
   encodeReferenceImage?(input: { buffer: Buffer; mimeType?: string; name?: string }): Promise<ReferenceImagePayload>;
+  /** 참조 시트 생성 시 PNG 외 포맷(JPEG/WebP 등)을 RGBA로 디코딩할 때 사용 */
+  decodeRgba?: DecodeRgbaFn;
+  /** 생성된 공통 스타일 참조 시트(contact sheet)를 프로젝트 내부에 캐시 저장 */
+  saveReferenceSheetFiles?(projectId: string, sheets: Array<{ record: ReferenceSheetRecord; buffer: Buffer }>): Promise<StudioProject>;
 }
 
 const RECEIVABLE_PHASES = new Set(['waiting', 'collecting']);
@@ -112,7 +117,8 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
         ...(job.sceneId ? { sceneId: job.sceneId } : {}),
         stage: job.kind,
         prompt: job.prompt,
-        ...(job.referenceImage ? { referenceImage: job.referenceImage } : {})
+        ...(job.referenceImage ? { referenceImage: job.referenceImage } : {}),
+        ...(Array.isArray(job.attachments) && job.attachments.length ? { attachments: job.attachments } : {})
       });
       return diagnostics && !r.diagnostics ? { ...r, diagnostics } : r;
     }
@@ -227,8 +233,9 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
         outcome: 'invalid',
         phase: 'needs_user',
         needsUser: true,
+        mediaGeneratedOnGemini: true,
         errorCode: 'IMAGE_DATA_MISSING',
-        errorMessage: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.'
+        errorMessage: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 이 카드로 끌어놓거나 ‘최근 다운로드에서 선택’으로 해당 장면에 연결해 주세요.'
       });
     }
 
@@ -253,11 +260,13 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const isMissingScene = msg.includes('장면') && msg.includes('찾을 수 없습니다');
+      const isNotReadable = msg.includes('읽지 못했습니다') || msg.includes('crdownload') || msg.includes('시그니처');
       return queue.setOutcome(job.jobId, job.requestId, {
         outcome: isMissingScene ? 'stale' : 'invalid',
-        phase: isMissingScene ? 'needs_user' : 'error',
-        needsUser: isMissingScene,
-        errorCode: isMissingScene ? 'SCENE_NOT_FOUND' : 'SAVE_FAILED',
+        phase: isMissingScene || isNotReadable ? 'needs_user' : 'error',
+        needsUser: isMissingScene || isNotReadable,
+        ...(isNotReadable ? { mediaGeneratedOnGemini: true } : {}),
+        errorCode: isMissingScene ? 'SCENE_NOT_FOUND' : isNotReadable ? 'FILE_NOT_READABLE' : 'SAVE_FAILED',
         errorMessage: msg
       });
     }
@@ -289,11 +298,13 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
   }
 
   /**
-   * Phase 5 확장: 장면 단위 동영상 생성 시작 (반자동).
+   * Phase 5 확장: 장면 단위 동영상 생성 시작 (이미지→동영상 2단계 패스).
    * - 같은 작품·같은 장면의 진행 중 video 작업이 있으면 새로 보내지 않음
    * - sceneId 필수, scene.videoPrompt 필수
+   * - 모든 장면의 이미지 패스(이미지 장면 + 영상 장면 기준 이미지)가 완료되어야 동영상 생성 가능 (textOnly 명시 제외)
+   * - 공통 스타일 참조 세트(4장 이하: 개별 참조 / 5장 이상: 참조 시트 1~4장) + 이번 장면 기준 이미지를 attachments[]로 구성
    */
-  async function startVideo(projectId: string, sceneId: string, options?: { useReferenceImage?: boolean }): Promise<GeminiAnalysisStartResult> {
+  async function startVideo(projectId: string, sceneId: string, options?: VideoStartOptions): Promise<GeminiAnalysisStartResult> {
     const cleanSceneId = String(sceneId || '').trim();
     if (!cleanSceneId) return { ok: false, message: '동영상을 생성할 장면 ID가 필요합니다.' };
     const key = `${projectId}\u0000video\u0000${cleanSceneId}`;
@@ -312,7 +323,7 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
       const scene = project.scenes.find(s => s.id === cleanSceneId);
       if (!scene) return { ok: false, message: `장면(${cleanSceneId})을 찾을 수 없습니다.` };
       if (!scene.videoPrompt || !scene.videoPrompt.trim()) {
-        return { ok: false, message: `${scene.id} 장면의 동영상 생성 프롬프트(videoPrompt)가 비어 있습니다. 생성 프롬프트 단계에서 먼저 입력해 주세요.` };
+        return { ok: false, errorCode: 'EMPTY_VIDEO_PROMPT', message: `${scene.id} 장면의 동영상 생성 프롬프트(videoPrompt)가 비어 있습니다. 생성 프롬프트 단계에서 먼저 입력해 주세요.` };
       }
       const existing = queue.findActive(projectId, 'video', cleanSceneId);
       if (existing) {
@@ -323,26 +334,68 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
           message: `이미 진행 중인 ${cleanSceneId} 장면 동영상 생성 작업이 있어 새로 보내지 않았습니다.`
         };
       }
-      if (planMediaBatch(project).some(step => step.kind === 'image' || step.kind === 'reference')) {
-        return { ok: false, message: '이미지를 모두 만든 뒤에 동영상을 만들 수 있어요.' };
+
+      const explicitTextOnly = options?.textOnly === true || options?.useReferenceImage === false;
+      const imagePass = inspectImagePass(project);
+
+      if (!explicitTextOnly) {
+        if (planMediaBatch(project).some(step => step.kind === 'image' || step.kind === 'reference') || !imagePass.ready) {
+          const missingList = imagePass.missingScenes.map(m => `${m.sceneId}(${m.missingReason === 'NO_IMAGE_PROMPT' ? '이미지 프롬프트 없음' : '이미지 미연결'})`).join(', ');
+          return {
+            ok: false,
+            errorCode: 'IMAGE_PASS_INCOMPLETE',
+            message: `이미지를 모두 만든 뒤에 동영상을 만들 수 있어요. ${missingList ? `누락: ${missingList}. ` : ''}기준 이미지 생성/수동 연결을 완료하거나 「텍스트만으로 동영상 생성」을 선택해 주세요.`
+          };
+        }
+      } else {
+        // 명시적 텍스트 전용 모드에서도 다른 이미지 장면들이 아직 진행 전이면 기본 배치 규칙을 지킴
+        if (planMediaBatch(project, { allowTextOnlyVideo: true }).some(step => step.kind === 'image')) {
+          return { ok: false, errorCode: 'IMAGE_PASS_INCOMPLETE', message: '이미지를 모두 만든 뒤에 동영상을 만들 수 있어요.' };
+        }
       }
 
       let referenceImage: ReferenceImagePayload | undefined;
-      if (options?.useReferenceImage !== false) {
+      let attachments: GeminiAttachmentPayload[] = [];
+      let referenceNames: string[] = [];
+
+      if (!explicitTextOnly) {
         const refAsset = findSceneReferenceImage(project, cleanSceneId);
-        if (!refAsset && options?.useReferenceImage) {
-          return { ok: false, message: '기준 이미지가 없습니다. 먼저 「기준 이미지 먼저 만들기」로 이미지를 만들거나 가져와 주세요.' };
+        if (!refAsset) {
+          return {
+            ok: false,
+            errorCode: 'MISSING_REFERENCE_IMAGE',
+            message: '기준 이미지가 없습니다. 먼저 「기준 이미지 먼저 만들기」나 「파일 선택 / 드래그해서 연결」로 이미지를 연결하거나, 「… → 텍스트만으로 동영상 생성」을 선택해 주세요.'
+          };
         }
-        if (refAsset && (!deps.readAssetBuffer || !deps.encodeReferenceImage)) {
+        if (!deps.readAssetBuffer || !deps.encodeReferenceImage) {
           return { ok: false, message: '기준 이미지를 읽어 첨부할 준비가 되어 있지 않습니다.' };
         }
-        if (refAsset && deps.readAssetBuffer && deps.encodeReferenceImage) {
-          try {
-            const buffer = await deps.readAssetBuffer(projectId, refAsset.relativePath);
-            referenceImage = await deps.encodeReferenceImage({ buffer, mimeType: undefined, name: refAsset.name });
-          } catch (e) {
-            return { ok: false, message: '기준 이미지를 준비하지 못했습니다: ' + (e instanceof Error ? e.message : String(e)) };
-          }
+        try {
+          const built = await buildVideoAttachmentsForScene(
+            project,
+            cleanSceneId,
+            {
+              readAssetBuffer: deps.readAssetBuffer,
+              encodeImage: deps.encodeReferenceImage,
+              decodeRgba: deps.decodeRgba,
+              async saveReferenceSheets(sheets) {
+                if (deps.saveReferenceSheetFiles) {
+                  project = await deps.saveReferenceSheetFiles(projectId, sheets);
+                }
+              }
+            },
+            {
+              useReferenceImage: true,
+              useStyleSheets: options?.useStyleSheets !== false,
+              prioritySceneIds: options?.prioritySceneIds,
+              sheetMode: options?.sheetMode
+            }
+          );
+          referenceImage = built.sceneReference;
+          attachments = built.attachments;
+          referenceNames = built.referenceNames;
+        } catch (e) {
+          return { ok: false, message: '기준 이미지를 준비하지 못했습니다: ' + (e instanceof Error ? e.message : String(e)) };
         }
         if (refAsset && scene.referenceImageAssetId !== refAsset.id) {
           try {
@@ -354,8 +407,20 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
         }
       }
 
-      const prompt = makeVideoGenerationPrompt(project, cleanSceneId, { hasReferenceImage: !!referenceImage });
-      const job = await queue.enqueue({ projectId, kind: 'video', sceneId: cleanSceneId, prompt, ...(referenceImage ? { referenceImage } : {}) });
+      const prompt = makeVideoGenerationPrompt(project, cleanSceneId, {
+        hasReferenceImage: !!referenceImage,
+        hasStyleReference: attachments.some(a => a.role === 'style-sheet' || a.role === 'character-reference'),
+        referenceNames,
+        sceneReferenceName: referenceImage?.name
+      });
+      const job = await queue.enqueue({
+        projectId,
+        kind: 'video',
+        sceneId: cleanSceneId,
+        prompt,
+        ...(referenceImage ? { referenceImage } : {}),
+        ...(attachments.length ? { attachments } : {})
+      });
       void kick();
       return { ok: true, job };
     } finally {
@@ -480,11 +545,13 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const isMissingScene = msg.includes('장면') && msg.includes('찾을 수 없습니다');
+      const isNotReadable = msg.includes('읽지 못했습니다') || msg.includes('crdownload') || msg.includes('시그니처');
       return queue.setOutcome(job.jobId, job.requestId, {
         outcome: isMissingScene ? 'stale' : 'invalid',
-        phase: isMissingScene ? 'needs_user' : 'error',
-        needsUser: isMissingScene,
-        errorCode: isMissingScene ? 'SCENE_NOT_FOUND' : 'SAVE_FAILED',
+        phase: isMissingScene || isNotReadable ? 'needs_user' : 'error',
+        needsUser: isMissingScene || isNotReadable,
+        ...(isNotReadable ? { mediaGeneratedOnGemini: true } : {}),
+        errorCode: isMissingScene ? 'SCENE_NOT_FOUND' : isNotReadable ? 'FILE_NOT_READABLE' : 'SAVE_FAILED',
         errorMessage: msg
       });
     }

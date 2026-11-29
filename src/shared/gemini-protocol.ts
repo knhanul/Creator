@@ -20,6 +20,8 @@ export type MessageType =
   | 'GEMINI_STATUS_RESULT'
   | 'PROMPT_SUBMIT_REQUEST'
   | 'PROMPT_SUBMIT_RESULT'
+  | 'ATTACHMENT_CHUNK_REQUEST'
+  | 'ATTACHMENT_CHUNK_RESULT'
   | 'RESPONSE_RECEIVED'
   | 'JOB_PROGRESS'
   | 'DOWNLOAD_EVENT'
@@ -107,10 +109,73 @@ export interface HostInfoResult extends BaseMessage {
  */
 export type SendState = 'sent' | 'not_sent' | 'uncertain';
 
+export interface ProtocolAttachment {
+  role: 'scene-reference' | 'character-reference' | 'style-sheet';
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  assetId?: string;
+  sceneId?: string;
+  checksum?: string;
+  order?: number;
+}
+
+export interface AttachmentChunkRequest extends BaseMessage {
+  type: 'ATTACHMENT_CHUNK_REQUEST';
+  payload: {
+    jobId: string;
+    projectId: string;
+    sceneId?: string;
+    attachmentIndex: number;
+    totalAttachments: number;
+    chunkIndex: number;
+    totalChunks: number;
+    chunkData: string;
+    name: string;
+    mimeType: string;
+    role: 'scene-reference' | 'character-reference' | 'style-sheet';
+    assetId?: string;
+    attachmentSceneId?: string;
+    checksum: string;
+  };
+}
+
+export interface AttachmentChunkResult extends BaseMessage {
+  type: 'ATTACHMENT_CHUNK_RESULT';
+  payload: {
+    ok: boolean;
+    jobId: string;
+    attachmentIndex: number;
+    chunkIndex: number;
+    assembled?: boolean;
+    errorCode?: string;
+    message?: string;
+  };
+}
+
 export interface PromptSubmitRequest extends BaseMessage {
   type: 'PROMPT_SUBMIT_REQUEST';
   /** marker: Gemini 대화에서 이번 요청의 질문 블록을 식별하는 표식(프롬프트 끝에 한 줄로 붙음) */
-  payload: { prompt: string; stage: string; jobId: string; projectId: string; sceneId?: string; marker: string; referenceImage?: { name: string; mimeType: string; dataUrl: string } };
+  payload: {
+    prompt: string;
+    stage: string;
+    jobId: string;
+    projectId: string;
+    sceneId?: string;
+    marker: string;
+    referenceImage?: { name: string; mimeType: string; dataUrl: string };
+    attachments?: ProtocolAttachment[];
+    /** 청크로 먼저 전송된 첨부 메타데이터 목록 (조립 완료 검증용) */
+    chunkedAttachments?: Array<{
+      role: 'scene-reference' | 'character-reference' | 'style-sheet';
+      name: string;
+      mimeType: string;
+      assetId?: string;
+      sceneId?: string;
+      checksum: string;
+      order: number;
+    }>;
+  };
 }
 
 export interface PromptSubmitResult extends BaseMessage {
@@ -187,6 +252,8 @@ export type ProtocolMessage =
   | GeminiStatusResult
   | PromptSubmitRequest
   | PromptSubmitResult
+  | AttachmentChunkRequest
+  | AttachmentChunkResult
   | ResponseReceived
   | JobProgress
   | DownloadEventMessage

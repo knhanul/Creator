@@ -43,6 +43,87 @@ let activeImageJob = null;
 const recentImageDownloads = [];
 /** 다운로드 완료를 기다리는 대기자 */
 let pendingDownloadWaiter = null;
+/** Native Messaging 1MB 한도 대응: 분할 전송된 첨부 파일 조립 버퍼 (jobId -> Map(attachmentIndex -> info)) */
+const pendingAttachmentChunks = new Map();
+
+async function computeSimpleChecksum(str) {
+  const s = String(str || '');
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder === 'function') {
+      const buf = new TextEncoder().encode(s);
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      const arr = Array.from(new Uint8Array(digest));
+      return arr.map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+    }
+  } catch { /* fallback below */ }
+  return null;
+}
+
+async function handleAttachmentChunk(msg) {
+  const p = msg.payload || {};
+  const base = {
+    requestId: msg.requestId,
+    jobId: p.jobId || msg.jobId,
+    projectId: p.projectId || msg.projectId,
+    sceneId: p.sceneId || msg.sceneId
+  };
+  const reply = (payload) => sendToHost(envelope('ATTACHMENT_CHUNK_RESULT', base, {
+    jobId: base.jobId,
+    attachmentIndex: Number(p.attachmentIndex) || 0,
+    chunkIndex: Number(p.chunkIndex) || 0,
+    ...payload
+  }));
+
+  if (!base.jobId || typeof p.attachmentIndex !== 'number' || typeof p.chunkIndex !== 'number' || typeof p.totalChunks !== 'number' || p.totalChunks < 1) {
+    return reply({ ok: false, errorCode: 'ATTACHMENT_CHUNK_FAILED', message: '첨부 청크 메타데이터가 올바르지 않습니다.' });
+  }
+  let jobMap = pendingAttachmentChunks.get(base.jobId);
+  if (!jobMap) {
+    jobMap = new Map();
+    pendingAttachmentChunks.set(base.jobId, jobMap);
+  }
+  let entry = jobMap.get(p.attachmentIndex);
+  if (!entry || entry.totalChunks !== p.totalChunks || entry.checksum !== p.checksum) {
+    entry = {
+      name: p.name || `attachment_${p.attachmentIndex + 1}.png`,
+      mimeType: p.mimeType || 'image/png',
+      role: p.role || 'style-sheet',
+      assetId: p.assetId,
+      sceneId: p.attachmentSceneId,
+      checksum: p.checksum || '',
+      totalChunks: p.totalChunks,
+      chunks: new Array(p.totalChunks).fill(null),
+      receivedCount: 0,
+      dataUrl: null,
+      updatedAt: Date.now()
+    };
+    jobMap.set(p.attachmentIndex, entry);
+  }
+  // 중복 조각 방지: 이미 받은 인덱스는 덮어쓰되 카운트는 중복 증가하지 않음
+  if (entry.chunks[p.chunkIndex] === null) {
+    entry.receivedCount++;
+  }
+  entry.chunks[p.chunkIndex] = String(p.chunkData || '');
+  entry.updatedAt = Date.now();
+
+  if (entry.receivedCount === entry.totalChunks && entry.chunks.every((c) => typeof c === 'string')) {
+    const assembled = entry.chunks.join('');
+    if (entry.checksum) {
+      const actual = await computeSimpleChecksum(assembled);
+      if (actual && actual !== entry.checksum) {
+        jobMap.delete(p.attachmentIndex);
+        return reply({
+          ok: false,
+          errorCode: 'ATTACHMENT_CHUNK_FAILED',
+          message: `첨부 파일(${entry.name}) 체크섬 불일치(예상: ${entry.checksum}, 실제: ${actual})`
+        });
+      }
+    }
+    entry.dataUrl = assembled;
+    return reply({ ok: true, assembled: true });
+  }
+  return reply({ ok: true, assembled: false });
+}
 
 function connect() {
   if (port) return;
@@ -141,14 +222,58 @@ async function handleSubmit(msg) {
   if (!tab?.id) return reply({ success: false, sendState: 'not_sent', errorCode: 'NO_TAB', needsUser: true, message: 'Gemini 탭을 찾을 수 없습니다.' });
   // 사용자가 전송 내용을 바로 볼 수 있도록 Gemini 탭을 앞으로 가져옵니다(백그라운드 탭 타이머 제한도 피함).
   try { await chrome.tabs.update(tab.id, { active: true }); } catch { /* ignore */ }
+
+  // 청크로 분할 전송된 첨부가 있으면 조립 완료 및 체크섬 확인
+  let attachments = Array.isArray(msg.payload?.attachments) ? msg.payload.attachments : undefined;
+  if (Array.isArray(msg.payload?.chunkedAttachments) && msg.payload.chunkedAttachments.length > 0) {
+    const jobMap = pendingAttachmentChunks.get(base.jobId);
+    if (!jobMap) {
+      return reply({
+        success: false,
+        sendState: 'not_sent',
+        errorCode: 'ATTACHMENT_CHUNK_FAILED',
+        needsUser: true,
+        message: '분할 전송된 첨부 이미지 버퍼를 찾지 못했습니다. 전송하지 않았습니다.'
+      });
+    }
+    const assembledList = [];
+    for (let i = 0; i < msg.payload.chunkedAttachments.length; i++) {
+      const meta = msg.payload.chunkedAttachments[i];
+      const entry = jobMap.get(i);
+      if (!entry || !entry.dataUrl || (meta.checksum && entry.checksum && meta.checksum !== entry.checksum)) {
+        pendingAttachmentChunks.delete(base.jobId);
+        return reply({
+          success: false,
+          sendState: 'not_sent',
+          errorCode: 'ATTACHMENT_CHUNK_FAILED',
+          needsUser: true,
+          message: `첨부 이미지(${meta.name || i + 1}) 조각이 모두 도착하지 않았거나 손상되었습니다. 전송하지 않았습니다.`
+        });
+      }
+      assembledList.push({
+        role: meta.role || entry.role,
+        name: meta.name || entry.name,
+        mimeType: meta.mimeType || entry.mimeType,
+        dataUrl: entry.dataUrl,
+        ...(meta.assetId ? { assetId: meta.assetId } : {}),
+        ...(meta.sceneId ? { sceneId: meta.sceneId } : {}),
+        checksum: meta.checksum || entry.checksum,
+        order: meta.order || i + 1
+      });
+    }
+    pendingAttachmentChunks.delete(base.jobId);
+    attachments = assembledList;
+  }
+
   if (MEDIA_STAGES.has(msg.payload?.stage)) {
-    activeImageJob = { ...base, stage: msg.payload.stage, submittedAt: Date.now() };
+    activeImageJob = { ...base, stage: msg.payload.stage, marker: msg.payload?.marker, tabId: tab.id, submittedAt: Date.now() };
   }
   const r = await deliver(tab.id, {
     type: 'SUBMIT_PROMPT', protocol: AUTOMATION_PROTOCOL, prompt: msg.payload?.prompt, marker: msg.payload?.marker,
     stage: msg.payload?.stage, sceneId: base.sceneId,
     jobId: base.jobId, requestId: base.requestId, projectId: base.projectId,
-    ...(msg.payload?.referenceImage ? { referenceImage: msg.payload.referenceImage } : {})
+    ...(msg.payload?.referenceImage ? { referenceImage: msg.payload.referenceImage } : {}),
+    ...(attachments && attachments.length ? { attachments } : {})
   });
   const tabInfo = { id: tab.id, title: tab.title || '', url: tab.url || '' };
   if (!r.delivered) {
@@ -237,6 +362,7 @@ function onNativeMessage(msg) {
     return;
   }
   if (msg.type === 'PROMPT_SUBMIT_REQUEST') { void handleSubmit(msg); return; }
+  if (msg.type === 'ATTACHMENT_CHUNK_REQUEST') { void handleAttachmentChunk(msg); return; }
   if (msg.type === 'RESULT_QUERY_REQUEST') { void handleResultQuery(msg); return; }
   if (msg.type === 'SELECTOR_PROBE_REQUEST') { void handleProbe(msg); return; }
 }
@@ -262,7 +388,7 @@ async function tryFetchImageAsDataUrl(imageUrl) {
   }
 }
 
-/** 다운로드 항목이 요청된 Gemini 미디어(image/video/music) 다운로드인지 판별 */
+/** 다운로드 항목이 요청된 Gemini 미디어(image/video/music) 다운로드인지 판별 (.crdownload 제외) */
 function isLikelyImageDownload(item, minTimeMs, stage = 'image') {
   if (!item) return false;
   if (item.startTime) {
@@ -271,6 +397,7 @@ function isLikelyImageDownload(item, minTimeMs, stage = 'image') {
   }
   const mime = String(item.mime || '').toLowerCase();
   const filename = String(item.filename || '').toLowerCase();
+  if (/\.(crdownload|part|tmp)$/i.test(filename)) return false;
   const url = String(item.url || item.finalUrl || '').toLowerCase();
   const fromGemini = url.includes('googleusercontent.com') || url.includes('ggpht.com') || url.includes('gemini.google.com') || url.startsWith('blob:');
   if (stage === 'video') {
@@ -312,10 +439,18 @@ function waitForImageDownload(jobMeta, timeoutMs, startTimeoutMs = 0) {
   const minTime = typeof jobMeta.minTime === 'number'
     ? jobMeta.minTime
     : (activeImageJob && activeImageJob.jobId === jobMeta.jobId) ? activeImageJob.submittedAt : (Date.now() - 30000);
-  // 이미 직전에 완료된 다운로드가 있는지 먼저 확인
-  const hitIdx = recentImageDownloads.findIndex(d => d.at >= minTime - 2000 && (!d.consumed));
-  if (hitIdx >= 0) {
-    const hit = recentImageDownloads[hitIdx];
+  // 이미 직전에 완료된 다운로드가 있는지 먼저 확인 (단, 동시에 여러 개가 대기 중이면 경합 방지를 위해 AMBIGUOUS_DOWNLOAD로 확인 요청)
+  const candidates = recentImageDownloads.filter(d => d.at >= minTime - 2000 && !d.consumed && (!d.jobId || d.jobId === jobMeta.jobId));
+  if (candidates.length > 1) {
+    candidates.forEach(c => { c.consumed = true; });
+    return Promise.resolve({
+      ok: false,
+      errorCode: 'AMBIGUOUS_DOWNLOAD',
+      message: '동시에 여러 파일이 다운로드되어 어느 장면의 파일인지 확정할 수 없습니다. 최근 다운로드에서 선택해 연결해 주세요.'
+    });
+  }
+  if (candidates.length === 1) {
+    const hit = candidates[0];
     hit.consumed = true;
     return Promise.resolve(hit);
   }
@@ -579,9 +714,30 @@ chrome.downloads.onChanged.addListener((delta) => {
     const mimeType = item && typeof item.mime === 'string' ? item.mime : undefined;
 
     if (state === 'complete') {
+      const targetJob = pendingDownloadWaiter || activeImageJob;
       const outcome = filename
-        ? { ok: true, downloadId: delta.id, downloadPath: filename, mimeType, at: Date.now(), consumed: false }
-        : { ok: false, downloadId: delta.id, errorCode: 'DOWNLOAD_PATH_MISSING', message: MANUAL_IMPORT_GUIDE, at: Date.now(), consumed: false };
+        ? {
+            ok: true,
+            downloadId: delta.id,
+            downloadPath: filename,
+            mimeType,
+            at: Date.now(),
+            consumed: false,
+            jobId: targetJob?.jobId,
+            sceneId: targetJob?.sceneId,
+            tabId: targetJob?.tabId,
+            marker: targetJob?.marker
+          }
+        : {
+            ok: false,
+            downloadId: delta.id,
+            errorCode: 'DOWNLOAD_PATH_MISSING',
+            message: MANUAL_IMPORT_GUIDE,
+            at: Date.now(),
+            consumed: false,
+            jobId: targetJob?.jobId,
+            sceneId: targetJob?.sceneId
+          };
       if (isImg) {
         recentImageDownloads.unshift(outcome);
         if (recentImageDownloads.length > 10) recentImageDownloads.length = 10;
@@ -589,18 +745,18 @@ chrome.downloads.onChanged.addListener((delta) => {
           outcome.consumed = true;
           pendingDownloadWaiter.resolve(outcome);
         }
+        sendToHost(envelope('DOWNLOAD_EVENT', targetJob || { requestId: `dl-${delta.id}` }, {
+          downloadId: delta.id,
+          state: 'complete',
+          ...(filename ? { downloadPath: filename } : {}),
+          ...(mimeType ? { mimeType } : {}),
+          ...(targetJob?.jobId ? { jobId: targetJob.jobId } : {}),
+          ...(targetJob?.sceneId ? { sceneId: targetJob.sceneId } : {})
+        }));
       }
-      const targetJob = pendingDownloadWaiter || activeImageJob;
-      sendToHost(envelope('DOWNLOAD_EVENT', targetJob || { requestId: `dl-${delta.id}` }, {
-        downloadId: delta.id,
-        state: 'complete',
-        ...(filename ? { downloadPath: filename } : {}),
-        ...(mimeType ? { mimeType } : {}),
-        ...(targetJob?.jobId ? { jobId: targetJob.jobId } : {}),
-        ...(targetJob?.sceneId ? { sceneId: targetJob.sceneId } : {})
-      }));
     } else if (state === 'interrupted') {
-      const failOutcome = { ok: false, downloadId: delta.id, errorCode: 'DOWNLOAD_FAILED', message: MANUAL_IMPORT_GUIDE, at: Date.now(), consumed: false };
+      const targetJob = pendingDownloadWaiter || activeImageJob;
+      const failOutcome = { ok: false, downloadId: delta.id, errorCode: 'DOWNLOAD_FAILED', message: MANUAL_IMPORT_GUIDE, at: Date.now(), consumed: false, jobId: targetJob?.jobId, sceneId: targetJob?.sceneId };
       if (isImg) {
         recentImageDownloads.unshift(failOutcome);
         if (recentImageDownloads.length > 10) recentImageDownloads.length = 10;
@@ -608,14 +764,13 @@ chrome.downloads.onChanged.addListener((delta) => {
           failOutcome.consumed = true;
           pendingDownloadWaiter.resolve(failOutcome);
         }
+        sendToHost(envelope('DOWNLOAD_EVENT', targetJob || { requestId: `dl-${delta.id}` }, {
+          downloadId: delta.id,
+          state: 'interrupted',
+          ...(targetJob?.jobId ? { jobId: targetJob.jobId } : {}),
+          ...(targetJob?.sceneId ? { sceneId: targetJob.sceneId } : {})
+        }));
       }
-      const targetJob = pendingDownloadWaiter || activeImageJob;
-      sendToHost(envelope('DOWNLOAD_EVENT', targetJob || { requestId: `dl-${delta.id}` }, {
-        downloadId: delta.id,
-        state: 'interrupted',
-        ...(targetJob?.jobId ? { jobId: targetJob.jobId } : {}),
-        ...(targetJob?.sceneId ? { sceneId: targetJob.sceneId } : {})
-      }));
     }
   })();
 });

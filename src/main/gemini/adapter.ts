@@ -2,7 +2,8 @@
  * Gemini Provider Adapter — isolates all Gemini-specific logic.
  * Connection failures do not affect the rest of the app.
  */
-import { AUTOMATION_PROTOCOL, classifySubmitResult, createMessage, makeRequestMarker, type MessageType, type PeerVersions, type ProtocolMessage, type SendState, type VersionIssue } from '../../shared/gemini-protocol';
+import { AUTOMATION_PROTOCOL, classifySubmitResult, createMessage, makeRequestMarker, type AttachmentChunkRequest, type AttachmentChunkResult, type MessageType, type PeerVersions, type ProtocolAttachment, type ProtocolMessage, type SendState, type VersionIssue } from '../../shared/gemini-protocol';
+import { createHash } from 'node:crypto';
 import { pipeClient } from './pipe-client';
 import { diagnose, formatDiagnostics, type ConnectionDiagnostics } from '../../shared/gemini-diagnostics';
 
@@ -31,8 +32,19 @@ export interface PromptJob {
   sceneId?: string;
   /** 큐 작업의 requestId. 응답 매칭에 그대로 쓰입니다. 없으면 새로 만듭니다(레거시 gemini:submit). */
   requestId?: string;
-  /** 이미지→동영상용 기준 이미지 (이미 650~700KB 이하로 인코딩된 dataUrl) */
+  /** 이미지→동영상용 기준 이미지 (이미 650~700KB 이하로 인코딩된 dataUrl, 하위 호환) */
   referenceImage?: { name: string; mimeType: string; dataUrl: string };
+  /** 다중 첨부 목록 (공통 스타일 참조 시트 + 장면 기준 이미지 등 최대 5장) */
+  attachments?: ProtocolAttachment[];
+}
+
+/** Native Messaging Host → Chrome 방향 1MB 하드 한도를 방어하기 위한 단일 메시지 안전 상한 */
+export const NATIVE_MSG_SAFE_BYTES = 750 * 1024;
+/** 첨부 청크 하나의 최대 문자열 길이 (약 480KB) */
+export const ATTACHMENT_CHUNK_CHARS = 480 * 1024;
+
+export function attachmentChecksum(dataUrl: string): string {
+  return createHash('sha256').update(String(dataUrl || '')).digest('hex').slice(0, 16);
 }
 
 export interface JobResult {
@@ -147,15 +159,104 @@ export class GeminiAdapter {
 
   async submitPrompt(job: PromptJob): Promise<JobResult> {
     const requestId = job.requestId || crypto.randomUUID();
-    const req = createMessage('PROMPT_SUBMIT_REQUEST', {
+    const marker = makeRequestMarker(requestId);
+    const normalizedAttachments: ProtocolAttachment[] = Array.isArray(job.attachments) && job.attachments.length > 0
+      ? job.attachments.map((a, idx) => ({
+          ...a,
+          checksum: a.checksum || attachmentChecksum(a.dataUrl),
+          order: a.order ?? idx + 1
+        }))
+      : job.referenceImage
+      ? [{
+          role: 'scene-reference',
+          name: job.referenceImage.name,
+          mimeType: job.referenceImage.mimeType,
+          dataUrl: job.referenceImage.dataUrl,
+          sceneId: job.sceneId,
+          checksum: attachmentChecksum(job.referenceImage.dataUrl),
+          order: 1
+        }]
+      : [];
+
+    // 전체 메시지 크기 먼저 계산 — 750KB를 초과하거나 첨부가 여러 장이어서 1MB 한도에 가까우면 청크 분할 전송
+    const inlineCandidate = createMessage('PROMPT_SUBMIT_REQUEST', {
       prompt: job.prompt,
       stage: job.stage,
       jobId: job.jobId,
       projectId: job.projectId,
       ...(job.sceneId ? { sceneId: job.sceneId } : {}),
-      marker: makeRequestMarker(requestId),
-      ...(job.referenceImage ? { referenceImage: job.referenceImage } : {})
+      marker,
+      ...(job.referenceImage ? { referenceImage: job.referenceImage } : {}),
+      ...(normalizedAttachments.length ? { attachments: normalizedAttachments } : {})
     }, { requestId, projectId: job.projectId, jobId: job.jobId, sceneId: job.sceneId });
+
+    const totalBytes = Buffer.byteLength(JSON.stringify(inlineCandidate), 'utf8');
+    let req = inlineCandidate;
+
+    if (normalizedAttachments.length > 0 && totalBytes > NATIVE_MSG_SAFE_BYTES) {
+      // 청크 분할 전송: 각 첨부 파일을 ATTACHMENT_CHUNK_CHARS 단위로 쪼개어 확장에 먼저 전달하고 조립 확인
+      for (let aIdx = 0; aIdx < normalizedAttachments.length; aIdx++) {
+        const att = normalizedAttachments[aIdx];
+        const raw = att.dataUrl;
+        const totalChunks = Math.max(1, Math.ceil(raw.length / ATTACHMENT_CHUNK_CHARS));
+        const csum = att.checksum || attachmentChecksum(raw);
+        for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
+          const chunkData = raw.slice(cIdx * ATTACHMENT_CHUNK_CHARS, (cIdx + 1) * ATTACHMENT_CHUNK_CHARS);
+          const chunkReq = createMessage<AttachmentChunkRequest>('ATTACHMENT_CHUNK_REQUEST', {
+            jobId: job.jobId,
+            projectId: job.projectId,
+            ...(job.sceneId ? { sceneId: job.sceneId } : {}),
+            attachmentIndex: aIdx,
+            totalAttachments: normalizedAttachments.length,
+            chunkIndex: cIdx,
+            totalChunks,
+            chunkData,
+            name: att.name,
+            mimeType: att.mimeType,
+            role: att.role,
+            ...(att.assetId ? { assetId: att.assetId } : {}),
+            ...(att.sceneId ? { attachmentSceneId: att.sceneId } : {}),
+            checksum: csum
+          }, {
+            requestId: `${requestId}-att-${aIdx}-chk-${cIdx}`,
+            projectId: job.projectId,
+            jobId: job.jobId,
+            sceneId: job.sceneId
+          });
+          const chunkRes = await this.request(chunkReq, 15000, ['ATTACHMENT_CHUNK_RESULT']);
+          if (!chunkRes || chunkRes.type !== 'ATTACHMENT_CHUNK_RESULT' || !(chunkRes as AttachmentChunkResult).payload?.ok) {
+            const errPayload = (chunkRes as AttachmentChunkResult | null)?.payload;
+            return {
+              success: false,
+              sendState: 'not_sent',
+              needsUser: true,
+              jobId: job.jobId,
+              errorCode: errPayload?.errorCode || 'ATTACHMENT_CHUNK_FAILED',
+              message: errPayload?.message || `참조 이미지(${att.name}) 분할 전송에 실패했습니다(${cIdx + 1}/${totalChunks}). 전송하지 않았습니다.`
+            };
+          }
+        }
+      }
+      // 모든 청크가 조립 확인되었으므로 본 요청에는 메타데이터와 체크섬만 담아 1MB 한도 안으로 전송
+      req = createMessage('PROMPT_SUBMIT_REQUEST', {
+        prompt: job.prompt,
+        stage: job.stage,
+        jobId: job.jobId,
+        projectId: job.projectId,
+        ...(job.sceneId ? { sceneId: job.sceneId } : {}),
+        marker,
+        chunkedAttachments: normalizedAttachments.map((a, idx) => ({
+          role: a.role,
+          name: a.name,
+          mimeType: a.mimeType,
+          ...(a.assetId ? { assetId: a.assetId } : {}),
+          ...(a.sceneId ? { sceneId: a.sceneId } : {}),
+          checksum: a.checksum || attachmentChecksum(a.dataUrl),
+          order: a.order ?? idx + 1
+        }))
+      }, { requestId, projectId: job.projectId, jobId: job.jobId, sceneId: job.sceneId });
+    }
+
     let sent = false;
     try {
       const res = await this.request(req, SUBMIT_TIMEOUT_MS, ['PROMPT_SUBMIT_RESULT'], () => { sent = true; });

@@ -3,12 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { access, cp, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
-import type { AssetKind, Brief, StudioProject, ProjectSummary } from '../shared/types';
+import type { AssetKind, Brief, RecentDownloadCandidate, ReferenceSheetRecord, StudioProject, ProjectSummary } from '../shared/types';
 import { isEmptyDraft, makeProject, mediaEpoch, summarize, toHandoff, toComposerDraft } from '../shared/workflow';
 import { migrateProjectDocument } from '../shared/original-versioning';
 import { INTERNAL } from '../shared/brand';
 import { bgmFileName, sceneAssetBase, splitExt, versionedFileName } from '../shared/asset-naming';
 import { linkSceneMediaAsset } from '../shared/reference-image';
+import { collectProjectSceneImages, computeReferenceSetCacheKey, planReferenceSheets } from '../shared/reference-sheets';
+import { decodePngBuffer, renderContactSheetPng } from './gemini/contact-sheet';
 
 const projectRegex=/^[0-9a-f-]{36}$/i;
 const ensureId=(id:string)=> {if (!projectRegex.test(id)) throw Error('유효하지 않은 작품 ID입니다.');return id;};
@@ -86,6 +88,44 @@ function kindFromExtension(ext:string):AssetKind|null{
   if(['.mp4','.mov','.m4v','.webm','.mkv'].includes(e))return 'video';
   if(['.mp3','.wav','.m4a','.flac','.ogg','.aac'].includes(e))return 'audio';return null;
 }
+
+/**
+ * 실제 파일 바이트 시그니처(매직 넘버) 및 불완전 다운로드(.crdownload) 여부를 검사한다.
+ * - .crdownload, .part, .tmp 확장자는 즉시 거부
+ * - image: PNG, JPEG, RIFF/WEBP, GIF87a/89a, BM 헤더 또는 테스트용 최소 바이트 검사
+ */
+export function verifyMediaFileSignature(buffer: Buffer, kind: AssetKind, filePath?: string): { valid: boolean; detectedMime?: string; reason?: string } {
+  if (filePath && /\.(crdownload|part|tmp)$/i.test(filePath)) {
+    return { valid: false, reason: '아직 다운로드가 끝나지 않은 임시 파일(.crdownload)입니다.' };
+  }
+  if (!buffer || buffer.byteLength === 0) {
+    return { valid: false, reason: '파일이 비어 있습니다(0 바이트).' };
+  }
+  if (kind === 'image') {
+    if (buffer.byteLength >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return { valid: true, detectedMime: 'image/png' };
+    }
+    if (buffer.byteLength >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+      return { valid: true, detectedMime: 'image/jpeg' };
+    }
+    if (buffer.byteLength >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+      return { valid: true, detectedMime: 'image/webp' };
+    }
+    if (buffer.byteLength >= 6 && (buffer.toString('ascii', 0, 6) === 'GIF87a' || buffer.toString('ascii', 0, 6) === 'GIF89a')) {
+      return { valid: true, detectedMime: 'image/gif' };
+    }
+    if (buffer.byteLength >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d) {
+      return { valid: true, detectedMime: 'image/bmp' };
+    }
+    // HTML 오류 페이지나 텍스트 파일이 .png로 잘못 저장된 경우 차단
+    const head = buffer.subarray(0, Math.min(64, buffer.byteLength)).toString('utf8').trim();
+    if (/^(<!doctype\s+html|<html|<head|<body|\{"error")/i.test(head)) {
+      return { valid: false, reason: '이미지 파일이 아니라 웹 페이지(HTML/JSON) 응답이 저장된 파일입니다.' };
+    }
+  }
+  return { valid: true };
+}
+
 /** assets/<kind>/ 안에서 이미 쓰고 있는 파일 이름(디스크 + project.json 참조) */
 async function takenNames(p:StudioProject,kind:AssetKind):Promise<Set<string>>{
   const names=new Set<string>();
@@ -104,33 +144,286 @@ async function writeNewAssetFile(p:StudioProject,kind:AssetKind,pick:(taken:Set<
   }
   throw Error('저장할 파일 이름을 정하지 못했습니다.');
 }
-export async function importAssets(id:string,targetSceneId?:string):Promise<StudioProject|null>{
-  const chosen=await dialog.showOpenDialog({title:'이미지·영상·음악 가져오기',properties:['openFile','multiSelections'],filters:[{name:'미디어 파일',extensions:['png','jpg','jpeg','webp','gif','bmp','mp4','mov','m4v','webm','mkv','mp3','wav','m4a','flac','ogg','aac']}]});
-  if(chosen.canceled || !chosen.filePaths.length)return null;
-  const p=await readProject(id);
-  const sceneIdx=targetSceneId?p.scenes.findIndex(sc=>sc.id===targetSceneId):-1;
-  // 장면에 연결할 파일(선택한 것 중 마지막 이미지·영상)만 S04_image.png 처럼 장면 이름을 붙이고, 나머지는 원래 이름 유지
-  const forScene=sceneIdx>=0?[...chosen.filePaths].reverse().find(f=>{const k=kindFromExtension(extname(f));return k==='image'||k==='video';}):undefined;
-  let lastImportedForScene:string|null=null;
-  for(const source of chosen.filePaths){const kind=kindFromExtension(extname(source));if(!kind)continue;
-    const unique=randomUUID();const original=basename(source);
-    const ext=extname(source).replace(/^\./,'').toLowerCase();
-    const pick=source===forScene
-      ?(taken:Set<string>)=>versionedFileName(sceneAssetBase(p.scenes[sceneIdx].id,sceneIdx,kind),ext,taken)
-      :(taken:Set<string>)=>{const {base,ext:e}=splitExt(safeName(original));return versionedFileName(base,e,taken);};
-    const {name,relative}=await writeNewAssetFile(p,kind,pick,async dest=>{await copyFile(source,dest,fsConstants.COPYFILE_EXCL);});
-    const s=await stat(resolveAssetPath(id,relative));p.assets.push({id:unique,kind,name,relativePath:relative,bytes:s.size,importedAt:new Date().toISOString()});
-    if(source===forScene)lastImportedForScene=unique;
+
+/** 주어진 로컬 파일 경로 배열을 프로젝트에 복사·저장하고 targetSceneId가 있으면 첫/선택 미디어를 장면에 연결한다 */
+export async function importAssetFilePaths(id: string, filePaths: string[], targetSceneId?: string): Promise<StudioProject | null> {
+  const validPaths = (filePaths || []).map(f => String(f || '').trim()).filter(Boolean);
+  if (!validPaths.length) return null;
+  for (const fp of validPaths) {
+    if (/\.(crdownload|part|tmp)$/i.test(fp)) {
+      throw new Error('다운로드가 아직 완료되지 않은 파일(.crdownload)은 가져올 수 없습니다. 다운로드가 끝난 뒤 다시 시도해 주세요.');
+    }
   }
-  if(targetSceneId&&lastImportedForScene){
-    const imported=p.assets.find(a=>a.id===lastImportedForScene);
-    p.scenes=p.scenes.map(sc=>{
-      if(sc.id!==targetSceneId||!imported)return sc;
-      return linkSceneMediaAsset(sc,imported,p.assets);
+  const p = await readProject(id);
+  const sceneIdx = targetSceneId ? p.scenes.findIndex(sc => sc.id === targetSceneId) : -1;
+  // 같은 장면에 여러 파일을 한꺼번에 넣으면 첫 번째 유효 미디어만 연결(또는 단일 선택 권장)
+  const forScene = sceneIdx >= 0
+    ? validPaths.find(f => { const k = kindFromExtension(extname(f)); return k === 'image' || k === 'video'; })
+    : undefined;
+  let lastImportedForScene: string | null = null;
+  for (const source of validPaths) {
+    const kind = kindFromExtension(extname(source));
+    if (!kind) continue;
+    const rawBuf = await readFile(source);
+    const sig = verifyMediaFileSignature(rawBuf, kind, source);
+    if (!sig.valid) {
+      throw new Error(sig.reason || '유효하지 않은 미디어 파일입니다.');
+    }
+    const unique = randomUUID();
+    const original = basename(source);
+    const ext = extname(source).replace(/^\./, '').toLowerCase();
+    const pick = source === forScene
+      ? (taken: Set<string>) => versionedFileName(sceneAssetBase(p.scenes[sceneIdx].id, sceneIdx, kind), ext, taken)
+      : (taken: Set<string>) => { const { base, ext: e } = splitExt(safeName(original)); return versionedFileName(base, e, taken); };
+    const { name, relative } = await writeNewAssetFile(p, kind, pick, async dest => { await copyFile(source, dest, fsConstants.COPYFILE_EXCL); });
+    const s = await stat(resolveAssetPath(id, relative));
+    p.assets.push({ id: unique, kind, name, relativePath: relative, bytes: s.size, importedAt: new Date().toISOString() });
+    if (source === forScene) lastImportedForScene = unique;
+  }
+  if (targetSceneId && lastImportedForScene) {
+    const imported = p.assets.find(a => a.id === lastImportedForScene);
+    p.scenes = p.scenes.map(sc => {
+      if (sc.id !== targetSceneId || !imported) return sc;
+      return linkSceneMediaAsset(sc, imported, p.assets);
+    });
+    // 입력 이미지가 바뀌었으므로 기존 참조 시트 캐시 무효화
+    p.referenceSheets = [];
+  }
+  const next = { ...p, revision: p.revision + 1, updatedAt: new Date().toISOString() };
+  await persist(next);
+  return next;
+}
+
+export async function importAssets(id:string,targetSceneId?:string,expectedKind?:AssetKind):Promise<StudioProject|null>{
+  let defaultPath: string | undefined;
+  try { defaultPath = app.getPath('downloads'); } catch { defaultPath = undefined; }
+  const filters = expectedKind === 'image'
+    ? [{ name: '이미지 파일', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }]
+    : expectedKind === 'video'
+    ? [{ name: '동영상 파일', extensions: ['mp4', 'mov', 'm4v', 'webm', 'mkv'] }]
+    : expectedKind === 'audio'
+    ? [{ name: '오디오 파일', extensions: ['mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'] }]
+    : [{ name: '미디어 파일', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'mp4', 'mov', 'm4v', 'webm', 'mkv', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'] }];
+  const properties: Array<'openFile' | 'multiSelections'> = targetSceneId ? ['openFile'] : ['openFile', 'multiSelections'];
+  const chosen=await dialog.showOpenDialog({
+    title: targetSceneId ? `${targetSceneId} 장면에 연결할 파일 선택` : '이미지·영상·음악 가져오기',
+    ...(defaultPath ? { defaultPath } : {}),
+    properties,
+    filters
+  });
+  if(chosen.canceled || !chosen.filePaths.length)return null;
+  return importAssetFilePaths(id, chosen.filePaths, targetSceneId);
+}
+
+/**
+ * 사용자 PC의 표준 다운로드 폴더에서 최근 미디어 파일 후보(최대 12개)를 조회한다.
+ * - 전체 폴더 감시나 하위 폴더 재귀 탐색을 하지 않고 다운로드 폴더 1단계만 읽는다.
+ * - .crdownload 및 0바이트 파일은 제외한다.
+ * - Gemini 파일명 패턴(Gemini_Generated_Image, Unnamed, S01 등)이나 최근 생성 파일을 우선 정렬한다.
+ */
+export async function listRecentDownloads(
+  projectId: string,
+  opts?: { sceneId?: string; kind?: AssetKind; downloadsDir?: string; limit?: number }
+): Promise<RecentDownloadCandidate[]> {
+  let dir = opts?.downloadsDir;
+  if (!dir) {
+    try { dir = app.getPath('downloads'); } catch { return []; }
+  }
+  if (!dir) return [];
+  let entries;
+  try {
+    const { readdir } = await import('node:fs/promises');
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const targetKind = opts?.kind;
+  const sceneId = (opts?.sceneId || '').toLowerCase();
+  const candidates: RecentDownloadCandidate[] = [];
+
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const name = ent.name;
+    if (/\.(crdownload|part|tmp)$/i.test(name)) continue;
+    const ext = extname(name).toLowerCase();
+    const kind = kindFromExtension(ext);
+    if (!kind) continue;
+    if (targetKind && kind !== targetKind) continue;
+    const fullPath = join(dir, name);
+    let st;
+    try {
+      st = await stat(fullPath);
+    } catch {
+      continue;
+    }
+    if (!st.size || st.size <= 0) continue;
+
+    const lower = name.toLowerCase();
+    const fromGeminiHint = /(gemini|generated|image_fx|veo|unnamed|download)/i.test(lower);
+    const matchedSceneId = sceneId && lower.includes(sceneId) ? opts?.sceneId : undefined;
+    // 최근 2시간 이내 파일 및 Gemini 힌트 파일에 가산점
+    const ageMin = Math.max(0, (Date.now() - st.mtimeMs) / 60000);
+    const score = (matchedSceneId ? 1000 : 0) + (fromGeminiHint ? 300 : 0) + Math.max(0, 240 - ageMin);
+
+    candidates.push({
+      path: fullPath,
+      name,
+      ext: ext.replace(/^\./, ''),
+      kind,
+      bytes: st.size,
+      mtimeMs: st.mtimeMs,
+      downloadedAt: new Date(st.mtimeMs).toISOString(),
+      fromGeminiHint,
+      matchedSceneId,
+      score
     });
   }
-  const next={...p,revision:p.revision+1,updatedAt:new Date().toISOString()};
-  await persist(next);return next;
+
+  candidates.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || b.mtimeMs - a.mtimeMs);
+  const top = candidates.slice(0, opts?.limit ?? 12);
+
+  // 상위 이미지 후보(최대 8개, 5MB 이하)는 선택 편의를 위해 작은 dataUrl 썸네일을 첨부
+  for (let i = 0; i < Math.min(8, top.length); i++) {
+    const c = top[i];
+    if (c.kind === 'image' && c.bytes <= 5 * 1024 * 1024) {
+      try {
+        const buf = await readFile(c.path);
+        const sig = verifyMediaFileSignature(buf, 'image', c.path);
+        if (sig.valid) {
+          const mime = sig.detectedMime || (c.ext === 'jpg' || c.ext === 'jpeg' ? 'image/jpeg' : c.ext === 'webp' ? 'image/webp' : 'image/png');
+          c.thumbnailDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+        }
+      } catch { /* ignore thumbnail read error */ }
+    }
+  }
+  return top;
+}
+
+/** 프로젝트 공통 스타일 참조 시트 파일들을 디스크에 저장하고 project.referenceSheets 메타데이터를 갱신한다 */
+export async function saveReferenceSheetFiles(
+  projectId: string,
+  sheets: Array<{ record: ReferenceSheetRecord; buffer: Buffer }>
+): Promise<StudioProject> {
+  const p = await readProject(projectId);
+  const records: ReferenceSheetRecord[] = [];
+  for (const item of sheets) {
+    const full = resolveAssetPath(projectId, item.record.relativePath);
+    await mkdir(dirname(full), { recursive: true });
+    await writeFile(full, item.buffer);
+    records.push({ ...item.record, bytes: item.buffer.byteLength });
+  }
+  const next: StudioProject = {
+    ...p,
+    referenceSheets: records,
+    revision: p.revision + 1,
+    updatedAt: new Date().toISOString()
+  };
+  await persist(next);
+  return next;
+}
+
+/** UI에서 「공통 시각 참조 관리 / 시트 다시 만들기」를 눌렀을 때 참조 시트를 생성·갱신한다 */
+export async function buildProjectReferenceSheets(
+  projectId: string,
+  options?: { force?: boolean; mode?: 'auto' | 'split' | 'selected' | 'quality'; prioritySceneIds?: string[] }
+): Promise<{ project: StudioProject; sheets: ReferenceSheetRecord[]; mode: 'individual' | 'sheets'; warning?: string }> {
+  const p = await readProject(projectId);
+  const entries = collectProjectSceneImages(p);
+  const plan = planReferenceSheets(p, {
+    mode: options?.mode,
+    prioritySceneIds: options?.prioritySceneIds
+  });
+  if (plan.mode === 'individual') {
+    return { project: p, sheets: [], mode: 'individual' };
+  }
+  const cacheKey = computeReferenceSetCacheKey(p, {
+    mode: options?.mode,
+    prioritySceneIds: options?.prioritySceneIds
+  });
+  const existing = (p.referenceSheets || []).filter(s => s.cacheKey === cacheKey);
+  if (!options?.force && existing.length === plan.sheetGroups.length && existing.length > 0) {
+    return { project: p, sheets: existing, mode: 'sheets', warning: plan.qualityWarning };
+  }
+
+  const decodeWithNativeOrPng = (buf: Buffer) => {
+    const png = decodePngBuffer(buf);
+    if (png) return png;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { nativeImage } = require('electron') as typeof import('electron');
+      const img = nativeImage.createFromBuffer(buf);
+      if (!img.isEmpty()) {
+        const size = img.getSize();
+        const bitmap = img.toBitmap();
+        if (size.width > 0 && size.height > 0 && bitmap.byteLength === size.width * size.height * 4) {
+          // BGRA -> RGBA 변환
+          const rgba = new Uint8Array(bitmap.byteLength);
+          for (let i = 0; i < bitmap.byteLength; i += 4) {
+            rgba[i] = bitmap[i + 2];
+            rgba[i + 1] = bitmap[i + 1];
+            rgba[i + 2] = bitmap[i];
+            rgba[i + 3] = bitmap[i + 3];
+          }
+          return { width: size.width, height: size.height, data: rgba };
+        }
+      }
+    } catch { /* ignore in non-electron env */ }
+    return null;
+  };
+
+  const toSave: Array<{ record: ReferenceSheetRecord; buffer: Buffer }> = [];
+  for (let sIdx = 0; sIdx < plan.sheetGroups.length; sIdx++) {
+    const group = plan.sheetGroups[sIdx];
+    const tiles: Array<{ sceneId: string; roleLabel: string; order: number; buffer: Buffer }> = [];
+    for (const entry of group) {
+      const buf = await readFile(resolveAssetPath(projectId, entry.asset.relativePath));
+      tiles.push({
+        sceneId: entry.scene.id,
+        roleLabel: entry.roleLabel,
+        order: entry.sceneIndex + 1,
+        buffer: buf
+      });
+    }
+    const rendered = renderContactSheetPng(tiles, {
+      sheetIndex: sIdx,
+      totalSheets: plan.sheetGroups.length,
+      decodeRgba: decodeWithNativeOrPng
+    });
+    const sheetName = `STYLE_SHEET_${String(sIdx + 1).padStart(2, '0')}_of_${String(plan.sheetGroups.length).padStart(2, '0')}.png`;
+    const relativePath = `assets/image/${sheetName}`;
+    const record: ReferenceSheetRecord = {
+      id: `sheet-${cacheKey.slice(0, 8)}-${sIdx + 1}`,
+      name: sheetName,
+      relativePath,
+      mimeType: 'image/png',
+      bytes: rendered.buffer.byteLength,
+      createdAt: new Date().toISOString(),
+      sceneIds: group.map(g => g.scene.id),
+      assetIds: group.map(g => g.asset.id),
+      cacheKey,
+      sheetIndex: sIdx,
+      totalSheets: plan.sheetGroups.length,
+      gridCols: rendered.cols,
+      gridRows: rendered.rows,
+      qualityWarning: plan.qualityWarning
+    };
+    toSave.push({ record, buffer: rendered.buffer });
+  }
+  const savedProject = await saveReferenceSheetFiles(projectId, toSave);
+  return {
+    project: savedProject,
+    sheets: savedProject.referenceSheets || [],
+    mode: 'sheets',
+    warning: plan.qualityWarning
+  };
+}
+
+export async function revealReferenceSheet(projectId: string, sheetId: string): Promise<void> {
+  const p = await readProject(projectId);
+  const sheet = (p.referenceSheets || []).find(s => s.id === sheetId);
+  if (!sheet) throw new Error('참조 시트 파일을 찾을 수 없습니다.');
+  shell.showItemInFolder(resolveAssetPath(projectId, sheet.relativePath));
 }
 
 function extFromMediaMime(kind: AssetKind, mime?: string): string {
@@ -205,6 +498,9 @@ export async function saveGeneratedMediaAsset(
     buffer = decoded.buffer;
     ext = decoded.ext;
   } else if (input.downloadPath) {
+    if (/\.(crdownload|part|tmp)$/i.test(input.downloadPath)) {
+      throw new Error('다운로드된 파일을 읽지 못했습니다: 아직 다운로드 중인 임시 파일(.crdownload)입니다.');
+    }
     // Chrome 다운로드 완료 직후 Windows 파일 잠금(.crdownload 이름 변경 등)이 잠깐 남을 수 있어 짧게 재시도
     let readBuf: Buffer | null = null;
     let lastErr: unknown = null;
@@ -221,6 +517,10 @@ export async function saveGeneratedMediaAsset(
       throw new Error(
         `다운로드된 파일을 읽지 못했습니다: ${lastErr instanceof Error ? lastErr.message : '파일이 비어 있거나 접근할 수 없습니다.'}`
       );
+    }
+    const sig = verifyMediaFileSignature(readBuf, kind, input.downloadPath);
+    if (!sig.valid) {
+      throw new Error(`다운로드된 파일 시그니처 검증 실패: ${sig.reason}`);
     }
     buffer = readBuf;
     const pathExt = extname(input.downloadPath).replace(/^\./, '').toLowerCase();
@@ -260,6 +560,7 @@ export async function saveGeneratedMediaAsset(
     ...p,
     assets: [...p.assets, asset],
     scenes: nextScenes,
+    ...(kind === 'image' && !stale ? { referenceSheets: [] } : {}),
     revision: p.revision + 1,
     updatedAt: importedAt
   };

@@ -65,6 +65,49 @@ export interface MediaAsset { id: string; kind: AssetKind; name: string; relativ
 export interface StageRecord { status: 'idle' | 'review' | 'approved'; raw: string; updatedAt: string | null; }
 export interface AIRecords { analysis: StageRecord; storyboard: StageRecord; prompt: StageRecord; editplan: StageRecord; }
 export interface Assembly { clips: EditClip[]; subtitleMode: 'original' | 'none'; transitionDefault: TransitionType; bgmAssetId: string | null; }
+
+export type MediaWorkflowPhase = 'IMAGE_PASS' | 'IMAGE_REVIEW' | 'VIDEO_PREP' | 'VIDEO_PASS' | 'MUSIC_PASS' | 'DONE';
+export type AttachmentRole = 'scene-reference' | 'character-reference' | 'style-sheet';
+export interface GeminiAttachmentPayload {
+  role: AttachmentRole;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  assetId?: string;
+  sceneId?: string;
+  checksum?: string;
+  order?: number;
+}
+export interface ReferenceSheetRecord {
+  id: string;
+  name: string;
+  relativePath: string;
+  mimeType: string;
+  bytes: number;
+  createdAt: string;
+  sceneIds: string[];
+  assetIds: string[];
+  cacheKey: string;
+  sheetIndex: number;
+  totalSheets: number;
+  gridCols: number;
+  gridRows: number;
+  qualityWarning?: string;
+}
+export interface RecentDownloadCandidate {
+  path: string;
+  name: string;
+  ext: string;
+  kind: AssetKind;
+  bytes: number;
+  mtimeMs: number;
+  downloadedAt: string;
+  thumbnailDataUrl?: string;
+  fromGeminiHint?: boolean;
+  matchedSceneId?: string;
+  score?: number;
+}
+
 export interface StudioProject {
   schema: 'creator.project.v1'; id: string; revision: number; createdAt: string; updatedAt: string; archived: boolean;
   brief: Brief;
@@ -76,6 +119,10 @@ export interface StudioProject {
   originalHistory?: OriginalVersionEntry[];
   /** 기준 원문 변경 후 재검토가 필요한 후속 단계 표시 (기존 프로젝트 하위 호환: optional) */
   reviewNeeded?: StageReviewFlags;
+  /** 프로젝트 내부 공통 스타일 참조 시트 캐시 (scene.assetId나 referenceImageAssetId를 대체하지 않음) */
+  referenceSheets?: ReferenceSheetRecord[];
+  /** 일괄 미디어 제작 상태 기계 진행 단계 (앱 재시작 후 재구성 가능) */
+  mediaWorkflowPhase?: MediaWorkflowPhase;
 }
 export interface ProjectSummary { id: string; title: string; genre: Genre; audience: Audience; updatedAt: string; createdAt: string; sceneCount: number; mediaCount: number; archived: boolean; /** 제목·원문이 아직 비어 있는 작성 중 작품 */ draft?: boolean; }
 export interface AppInfo { version: string; dataRoot: string; platform: string; }
@@ -117,15 +164,34 @@ export interface GeminiJobRecord {
   codeBlocks?: string[]; isolation?: string; progressChars?: number;
   tab?: { id: number; title: string; url?: string }; insertMethod?: string; sendEvidence?: string; /** 연결 확인 진단 텍스트 (본문 없음) */ diagnostics?: string;
   appliedAt?: string; appliedRevision?: number; validationError?: string;
-  /** 동영상 생성 시 Gemini 입력창에 첨부할 기준 이미지 (Native Messaging 전송용, 700KB 이하) */
+  /** 동영상 생성 시 Gemini 입력창에 첨부할 기준 이미지 (단일 필드 하위 호환) */
   referenceImage?: ReferenceImagePayload;
+  /** 다중 첨부 목록 (style-sheet, character-reference, scene-reference 순서·역할 포함) */
+  attachments?: GeminiAttachmentPayload[];
+  /** Gemini 화면에서 이미지/미디어 생성 자체가 감지되었는지 (생성됨 · 파일 수집 필요 상태 구분용) */
+  mediaGeneratedOnGemini?: boolean;
   /** 미디어 생성 작업 결과 메타데이터 (이미지·동영상·배경음악 공용) */
   imageDataUrl?: string; imageUrl?: string; mediaDataUrl?: string; mediaUrl?: string; downloadPath?: string; imageMimeType?: string; mediaMimeType?: string; assetId?: string;
   /** 오류·확인 필요로 멈추기 직전 단계 */
   stoppedPhase?: GeminiJobPhase;
 }
 export interface ReferenceImagePayload { name: string; mimeType: string; dataUrl: string; }
-export interface GeminiEnqueueInput { projectId: string; kind: GeminiJobKind; prompt: string; sceneId?: string; referenceImage?: ReferenceImagePayload; }
+export interface GeminiEnqueueInput {
+  projectId: string;
+  kind: GeminiJobKind;
+  prompt: string;
+  sceneId?: string;
+  referenceImage?: ReferenceImagePayload;
+  attachments?: GeminiAttachmentPayload[];
+}
+export interface VideoStartOptions {
+  useReferenceImage?: boolean;
+  textOnly?: boolean;
+  useStyleSheets?: boolean;
+  prioritySceneIds?: string[];
+  sheetMode?: 'auto' | 'split' | 'selected' | 'quality';
+  skipAttachmentGeneration?: boolean;
+}
 export type StudioAPI = {
   app: { info(): Promise<AppInfo>; openFolder(projectId: string): Promise<OperationResult>; };
   projects: {
@@ -140,7 +206,14 @@ export type StudioAPI = {
     /** 아무것도 입력하지 않은 작성 중 작품이면 지움 (지웠으면 true) */
     discardDraft(projectId: string): Promise<boolean>;
   };
-  assets: { import(projectId: string, targetSceneId?: string): Promise<StudioProject | null>; reveal(projectId: string, assetId: string): Promise<void>; };
+  assets: {
+    import(projectId: string, targetSceneId?: string, expectedKind?: AssetKind): Promise<StudioProject | null>;
+    importFilePaths(projectId: string, filePaths: string[], targetSceneId?: string): Promise<StudioProject | null>;
+    recentDownloads(projectId: string, sceneId?: string, kind?: AssetKind): Promise<RecentDownloadCandidate[]>;
+    reveal(projectId: string, assetId: string): Promise<void>;
+    revealReferenceSheet?(projectId: string, sheetId: string): Promise<void>;
+    buildReferenceSheets?(projectId: string, options?: { force?: boolean; mode?: 'auto' | 'split' | 'selected' | 'quality'; prioritySceneIds?: string[] }): Promise<{ project: StudioProject; sheets: ReferenceSheetRecord[]; mode: 'individual' | 'sheets'; warning?: string }>;
+  };
   clipboard: { write(text: string): Promise<void> };
   sources: {
     providers(): Promise<SourceProviderInfo[]>;
@@ -187,7 +260,7 @@ export type StudioAPI = {
     };
     /** Phase 5 확장: 장면별 동영상 생성(반자동) */
     video: {
-      start(projectId: string, sceneId: string, options?: { useReferenceImage?: boolean }): Promise<GeminiAnalysisStartResult>;
+      start(projectId: string, sceneId: string, options?: VideoStartOptions): Promise<GeminiAnalysisStartResult>;
       latest(projectId: string, sceneId?: string): Promise<GeminiJobRecord | null>;
       listForProject(projectId: string): Promise<GeminiJobRecord[]>;
     };
@@ -207,5 +280,5 @@ export type StudioAPI = {
     onJobUpdate(cb: (job: GeminiJobRecord) => void): () => void;
   };
 };
-export interface GeminiAnalysisStartResult { ok: boolean; job?: GeminiJobRecord; reused?: boolean; message?: string; }
+export interface GeminiAnalysisStartResult { ok: boolean; job?: GeminiJobRecord; reused?: boolean; message?: string; errorCode?: string; }
 export interface GeminiProbeResult { ok: boolean; message?: string; report?: unknown; tab?: { id: number; title: string }; }

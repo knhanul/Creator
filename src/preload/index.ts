@@ -3,7 +3,14 @@ import type {GeminiJobRecord,StudioAPI} from '../shared/types';
 const api:StudioAPI={
   app:{info:()=>ipcRenderer.invoke('app:info'),openFolder:(projectId)=>ipcRenderer.invoke('app:open-folder',projectId)},
   projects:{list:(includeArchived)=>ipcRenderer.invoke('projects:list',includeArchived),create:(brief)=>ipcRenderer.invoke('projects:create',brief),read:(id)=>ipcRenderer.invoke('projects:read',id),save:(p)=>ipcRenderer.invoke('projects:save',p),archive:(id,archive)=>ipcRenderer.invoke('projects:archive',id,archive),exportFolder:(id)=>ipcRenderer.invoke('projects:export',id),importProject:()=>ipcRenderer.invoke('projects:import'),discardDraft:(id)=>ipcRenderer.invoke('projects:discard-draft',id)},
-  assets:{import:(id,targetSceneId)=>ipcRenderer.invoke('assets:import',id,targetSceneId),reveal:(projectId,assetId)=>ipcRenderer.invoke('assets:reveal',projectId,assetId)},
+  assets:{
+    import:(id,targetSceneId,expectedKind)=>ipcRenderer.invoke('assets:import',id,targetSceneId,expectedKind),
+    importFilePaths:(id,filePaths,targetSceneId)=>ipcRenderer.invoke('assets:import-file-paths',id,filePaths,targetSceneId),
+    recentDownloads:(id,sceneId,kind)=>ipcRenderer.invoke('assets:recent-downloads',id,sceneId,kind),
+    reveal:(projectId,assetId)=>ipcRenderer.invoke('assets:reveal',projectId,assetId),
+    revealReferenceSheet:(projectId,sheetId)=>ipcRenderer.invoke('assets:reveal-sheet',projectId,sheetId),
+    buildReferenceSheets:(projectId,options)=>ipcRenderer.invoke('assets:build-reference-sheets',projectId,options)
+  },
   clipboard:{write:(text)=>ipcRenderer.invoke('clipboard:write',text)},
   sources:{
     providers:()=>ipcRenderer.invoke('sources:providers'),

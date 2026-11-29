@@ -97,12 +97,22 @@ export function visualStyleConsistency(project: StudioProject): string {
   return bits.join('. ');
 }
 
+export interface VideoPromptOptions {
+  hasReferenceImage?: boolean;
+  /** 작품 공통 시각 참조 시트 또는 공통 참조 이미지 첨부 여부 */
+  hasStyleReference?: boolean;
+  /** 첨부된 참조 파일 목록 요약 (예: 공통 참조 시트 2장 + S02_image.png) */
+  referenceNames?: string[];
+  /** 이번 장면의 기준 이미지 파일 이름 */
+  sceneReferenceName?: string;
+}
+
 /**
- * Phase 5 확장: 장면의 videoPrompt(+negativePrompt·화면비)로 Gemini 웹 동영상 생성 요청문을 만든다.
+ * Phase 5 확장: 장면의 videoPrompt(+negativePrompt·화면비·공통 스타일 참조·기준 이미지)로 Gemini 웹 동영상 생성 요청문을 만든다.
  * 참고: Gemini 웹의 동영상 생성(Veo 등)은 계정 등급·지역·UI 변경에 따라 불안정하거나 제한될 수 있다.
- * 도구 선택 시 새 채팅으로 넘어가면 앞 대화 맥락이 사라지므로, 확정 화풍·일관성 정보를 함께 넣는다.
+ * 도구 선택 시 새 채팅으로 넘어가면 앞 대화 맥락이 사라지므로, 확정 화풍·일관성 정보와 공통 시각 참조 규칙을 함께 넣는다.
  */
-export function makeVideoGenerationPrompt(project: StudioProject, sceneId: string, opts?: { hasReferenceImage?: boolean }): string {
+export function makeVideoGenerationPrompt(project: StudioProject, sceneId: string, opts?: VideoPromptOptions): string {
   const scene = project.scenes.find(s => s.id === sceneId);
   if (!scene) {
     throw new Error(`장면(${sceneId})을 찾을 수 없습니다.`);
@@ -111,16 +121,81 @@ export function makeVideoGenerationPrompt(project: StudioProject, sceneId: strin
   if (!basePrompt) {
     throw new Error(`${scene.id} 장면의 동영상 생성 프롬프트(videoPrompt)가 비어 있습니다. 생성 프롬프트 단계에서 먼저 작성해 주세요.`);
   }
-  const lines = opts?.hasReferenceImage
-    ? [
-        `Animate the attached reference image into a short cinematic video (${project.brief.aspectRatio} aspect ratio, gentle single motion, slow camera movement).`,
-        `Keep the exact characters, art style, composition, and colors from the attached reference image.`,
-        `Video prompt: ${basePrompt}`
-      ]
-    : [
-        `Generate a short cinematic video (${project.brief.aspectRatio} aspect ratio, gentle single motion, slow camera movement).`,
-        `Video prompt: ${basePrompt}`
-      ];
+
+  const title = (project.brief?.title || '').trim() || '무제';
+  const aspectRatio = project.brief?.aspectRatio || '16:9';
+  const b = project.analysis?.visualBible;
+  const styleText = [
+    visualStyleConsistency(project),
+    b?.styleSentence ? `Style: ${b.styleSentence}` : '',
+    b?.palette?.length ? `Palette: ${b.palette.join(', ')}` : '',
+    b?.lighting ? `Lighting: ${b.lighting}` : ''
+  ].filter(Boolean).join(' / ') || '작품 기본 화풍 유지';
+  const characterText = b?.character?.trim() || '기준 이미지의 등장인물 외형·의상·비율 고정';
+  const avoidList = [
+    ...(b?.avoid || []),
+    ...(scene.negativePrompt?.trim() ? [scene.negativePrompt.trim()] : []),
+    'text, subtitles, watermark'
+  ].filter(Boolean);
+  const avoidText = avoidList.join(', ');
+  const motionText = b?.motionStyle?.trim() || 'gentle single motion, slow camera movement';
+  const sceneRefLabel = opts?.sceneReferenceName || `${scene.id}_image`;
+
+  const lines: string[] = [];
+
+  if (opts?.hasReferenceImage) {
+    lines.push(
+      `Animate the attached reference image into a short cinematic video (${aspectRatio} aspect ratio, gentle single motion, slow camera movement).`,
+      `Keep the exact characters, art style, composition, and colors from the attached reference image.`
+    );
+  } else {
+    lines.push(
+      `Generate a short cinematic video (${aspectRatio} aspect ratio, gentle single motion, slow camera movement).`
+    );
+  }
+
+  lines.push(
+    `Video prompt: ${basePrompt}`,
+    '',
+    '[작품 공통 시각적 기준]',
+    '이 작품의 동영상은 같은 연작의 일부입니다. 함께 첨부한 \'공통 스타일 참조 시트\'(또는 공통 참조 이미지)에 등장하는',
+    '화풍, 인물의 얼굴/헤어/의상, 시대와 배경, 공간 구도, 색상, 채광을 일관되게 유지하세요.',
+    '공통 참조 시트는 다른 장면들의 시각적 통일성을 위한 자료이며, 새로운 등장인물이나 사물,',
+    '다른 장면의 배경을 이번 장면에 추가하라는 뜻은 아닙니다.',
+    `- 작품: ${title}`,
+    `- 화면비: ${aspectRatio}`,
+    `- 전체 화풍/팔레트/조명: ${styleText}`,
+    `- 고정 등장인물 설정: ${characterText}`,
+    `- 피할 요소: ${avoidText}`
+  );
+
+  if (opts?.referenceNames?.length) {
+    lines.push(`- 첨부 참조 구성(우선순위: scene-reference > character-reference > style-sheet): ${opts.referenceNames.join(', ')}`);
+  }
+
+  if (opts?.hasReferenceImage) {
+    lines.push(
+      '',
+      '[이번 장면의 기준 이미지 — 최우선]',
+      `별도로 첨부한 '${sceneRefLabel}'가 이번 동영상의 기준 프레임입니다.`,
+      '**이 기준 이미지에 이미 등장한 대상·구도·색·인물의 정체성을 최우선으로 고정**하세요.',
+      '다른 공통 참조 이미지보다 이번 장면의 기준 이미지가 우선합니다.'
+    );
+  }
+
+  lines.push(
+    '',
+    '[이번 장면의 행동과 카메라]',
+    `- 장면 번호/제목: ${scene.id} / ${scene.title}`,
+    `- 이번 장면 묘사: ${basePrompt}`,
+    `- 움직임: ${motionText}; 원본 장면에 없는 새 인물·장소·소품을 임의로 추가하지 않음`,
+    '- 자막/텍스트/워터마크 삽입 금지',
+    '',
+    '[검증 규칙]',
+    '첨부 파일의 일부를 읽지 못했거나 기준 이미지가 불명확하면 임의로 다른 이미지를 기준으로',
+    '영상을 만들지 말고 문제를 알려주세요.'
+  );
+
   const style = visualStyleConsistency(project);
   if (style) lines.push(`Visual style consistency: ${style}`);
   const bible = visualBibleLine(project);
@@ -324,27 +399,34 @@ export const ERROR_GUIDE: Record<string, { cause: string; fix: string }> = {
   PROJECT_NOT_FOUND: { cause: '요청한 작품을 찾을 수 없습니다(보관·삭제됨).', fix: '작품을 복원한 뒤 다시 요청해 주세요.' },
   SAVE_FAILED: { cause: '결과를 작품 파일에 저장하지 못했습니다.', fix: '작품을 다시 열고 「응답 다시 가져오기」 또는 「이 결과 적용」을 눌러 주세요.' },
   NO_IMAGE_GENERATED: { cause: 'Gemini가 이미지를 생성하지 않고 텍스트로만 응답했습니다.', fix: '프롬프트가 이미지 생성 정책에 저촉되었거나 모델이 텍스트로만 답했을 수 있습니다. Gemini 탭의 응답을 확인하고 프롬프트를 다듬은 뒤 다시 시도하거나, 이미지가 있다면 다운로드 후 「미디어 가져오기」로 추가해 주세요.' },
-  IMAGE_DETECT_FAILED: { cause: 'Gemini 응답이 완료되었으나 화면에서 생성된 이미지 요소를 자동으로 찾지 못했습니다(셀렉터 불일치 가능).', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.' },
-  DOWNLOAD_BUTTON_NOT_FOUND: { cause: 'Gemini에서 이미지가 생성되었으나 다운로드 버튼을 자동으로 찾지 못했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.' },
-  DOWNLOAD_TIMEOUT: { cause: 'Gemini 이미지 다운로드 버튼을 클릭했으나 일정 시간 내에 다운로드 완료를 확인하지 못했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드 폴더를 확인하거나 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.' },
-  DOWNLOAD_NOT_STARTED: { cause: 'Gemini가 \'다운로드됨\'만 표시하고 실제 파일을 보내지 않았습니다(탭을 새로고침해 한 번 더 받아 봤지만 실패).', fix: 'Gemini 탭에서 F5를 누른 뒤 이미지를 직접 받아 「가져와서 연결」을 누르거나, 「다시 가져오기」를 눌러 주세요.' },
-  MEDIA_NOT_FOUND: { cause: 'Gemini 대화에서 이 장면의 생성 결과를 다시 찾지 못했습니다.', fix: '생성했던 Gemini 대화를 열어 둔 뒤 「다시 가져오기」를 누르거나, 직접 받아 「가져와서 연결」을 눌러 주세요.' },
+  IMAGE_DETECT_FAILED: { cause: 'Gemini 응답이 완료되었으나 화면에서 생성된 이미지 요소를 자동으로 찾지 못했습니다(셀렉터 불일치 가능).', fix: '① Gemini에서 이미지 아래 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 연결 확인 → ④ 이어서 만들기' },
+  IMAGE_NOT_DETECTED: { cause: 'Gemini 응답 블록에서 생성된 이미지를 자동으로 식별하지 못했습니다.', fix: '① Gemini에서 이미지가 생성되었는지 확인하고 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 연결 확인 → ④ 이어서 만들기' },
+  DOWNLOAD_BUTTON_NOT_FOUND: { cause: 'Gemini에서 이미지가 생성되었으나 다운로드 버튼을 자동으로 찾지 못했습니다.', fix: '① Gemini에서 이미지 아래 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 연결 확인 → ④ 이어서 만들기' },
+  DOWNLOAD_TIMEOUT: { cause: 'Gemini 이미지 다운로드 버튼을 클릭했으나 일정 시간 내에 다운로드 완료를 확인하지 못했습니다.', fix: '① 다운로드 폴더(최근 다운로드 선택)를 확인하거나 Gemini에서 다운로드 클릭 → ② 파일을 이 카드로 끌어놓기 → ③ 연결 확인 → ④ 이어서 만들기' },
+  DOWNLOAD_NOT_STARTED: { cause: 'Gemini가 \'다운로드됨\'만 표시하고 실제 파일을 보내지 않았습니다(탭을 새로고침해 한 번 더 받아 봤지만 실패).', fix: '① Gemini 탭에서 F5를 누른 뒤 이미지를 직접 다운로드 → ② 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 아니면 「다시 가져오기」를 눌러 주세요.' },
+  FILE_NOT_READABLE: { cause: '다운로드된 파일이 아직 저장 중(.crdownload)이거나 비어 있어 읽지 못했습니다.', fix: '브라우저 다운로드가 끝난 뒤 「최근 다운로드에서 선택」 또는 파일을 이 카드로 끌어놓아 연결해 주세요.' },
+  AMBIGUOUS_DOWNLOAD: { cause: '동시에 여러 파일이 다운로드되어 어느 장면의 파일인지 확정할 수 없어 자동 연결을 보류했습니다.', fix: '잘못된 파일이 다른 장면에 연결되지 않도록 멈췄습니다. 「최근 다운로드에서 선택」에서 이 장면에 맞는 파일 1개를 골라 연결해 주세요.' },
+  MEDIA_NOT_FOUND: { cause: 'Gemini 대화에서 이 장면의 생성 결과를 다시 찾지 못했습니다.', fix: '생성했던 Gemini 대화를 열어 둔 뒤 「다시 가져오기」를 누르거나, 직접 받아 이 카드로 끌어놓아 연결해 주세요.' },
   RELOAD_FAILED: { cause: 'Gemini 탭을 새로고침하지 못했습니다.', fix: 'Gemini 탭에서 F5를 누른 뒤 「다시 가져오기」를 눌러 주세요.' },
   RELOAD_NOT_READY: { cause: '새로고침한 Gemini 탭이 제시간에 준비되지 않았습니다.', fix: 'Gemini 화면이 다 뜬 뒤 「다시 가져오기」를 눌러 주세요.' },
-  DOWNLOAD_FAILED: { cause: '브라우저에서 이미지 다운로드가 중단되었거나 실패했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.' },
-  DOWNLOAD_PATH_MISSING: { cause: '다운로드는 감지되었으나 로컬 파일 경로를 확보하지 못했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드한 파일을 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.' },
-  IMAGE_DATA_MISSING: { cause: 'Gemini에서 이미지 생성은 감지되었으나 이미지 파일 데이터를 자동으로 가져오지 못했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.' },
-  NO_VIDEO_GENERATED: { cause: 'Gemini가 동영상을 생성하지 않고 텍스트로만 응답했습니다(계정 등급 또는 정책 제한 가능).', fix: 'Gemini 탭에서 응답을 확인하세요. 동영상이 생성되었다면 Gemini에서 직접 다운로드한 뒤 미디어 가져오기로 추가해 주세요.' },
+  DOWNLOAD_FAILED: { cause: '브라우저에서 이미지 다운로드가 중단되었거나 실패했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 이 카드로 끌어놓거나 「최근 다운로드에서 선택」으로 연결해 주세요.' },
+  DOWNLOAD_PATH_MISSING: { cause: '다운로드는 감지되었으나 로컬 파일 경로를 확보하지 못했습니다.', fix: 'Gemini에서 이미지가 생성되었습니다. 「최근 다운로드에서 선택」 또는 파일을 이 카드로 끌어놓아 해당 장면에 연결해 주세요.' },
+  IMAGE_DATA_MISSING: { cause: 'Gemini에서 이미지 생성은 감지되었으나 이미지 파일 데이터를 자동으로 가져오지 못했습니다.', fix: '① Gemini에서 이미지 아래 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 연결 확인 → ④ 이어서 만들기' },
+  NO_VIDEO_GENERATED: { cause: 'Gemini가 동영상을 생성하지 않고 텍스트로만 응답했습니다(계정 등급 또는 정책 제한 가능).', fix: 'Gemini 탭에서 응답을 확인하세요. 동영상이 생성되었다면 Gemini에서 직접 다운로드한 뒤 이 카드로 끌어놓거나 「최근 다운로드에서 선택」으로 추가해 주세요.' },
   NO_MUSIC_GENERATED: { cause: 'Gemini가 배경음악을 생성하지 않고 텍스트로만 응답했습니다(계정 등급 또는 기능 미지원 가능).', fix: 'Gemini 탭에서 응답을 확인하세요. 음악이 생성되었다면 Gemini에서 직접 다운로드한 뒤 미디어 가져오기로 추가해 주세요.' },
-  MEDIA_DETECT_FAILED: { cause: 'Gemini 응답이 완료되었으나 화면에서 생성된 동영상/음악 요소를 자동으로 감지하지 못했습니다.', fix: 'Gemini에서 직접 다운로드한 뒤 미디어 가져오기로 추가해 주세요.' },
-  MEDIA_DATA_MISSING: { cause: '생성된 동영상/음악 파일 데이터를 자동으로 확보하지 못했습니다.', fix: 'Gemini에서 직접 다운로드한 뒤 미디어 가져오기로 추가해 주세요.' },
+  MEDIA_DETECT_FAILED: { cause: 'Gemini 응답이 완료되었으나 화면에서 생성된 동영상/음악 요소를 자동으로 감지하지 못했습니다.', fix: 'Gemini에서 직접 다운로드한 뒤 이 카드로 끌어놓거나 「최근 다운로드에서 선택」으로 추가해 주세요.' },
+  MEDIA_DATA_MISSING: { cause: '생성된 동영상/음악 파일 데이터를 자동으로 확보하지 못했습니다.', fix: 'Gemini에서 직접 다운로드한 뒤 이 카드로 끌어놓거나 「최근 다운로드에서 선택」으로 추가해 주세요.' },
   SCENE_NOT_FOUND: { cause: '미디어를 연결할 대상 장면을 프로젝트에서 찾을 수 없습니다.', fix: '스토리보드에서 장면 목록을 확인한 뒤 다시 시도해 주세요.' },
   EMPTY_IMAGE_PROMPT: { cause: '이 장면의 이미지 생성 프롬프트가 비어 있습니다.', fix: '생성 프롬프트 단계에서 해당 장면의 이미지 프롬프트를 먼저 생성하거나 입력해 주세요.' },
   EMPTY_VIDEO_PROMPT: { cause: '이 장면의 동영상 생성 프롬프트가 비어 있습니다.', fix: '생성 프롬프트 단계의 고급 설정에서 동영상 프롬프트를 먼저 입력해 주세요.' },
   EMPTY_BGM_PROMPT: { cause: '작품의 배경음악 프롬프트(bgmPrompt)가 비어 있습니다.', fix: '생성 프롬프트 단계에서 프롬프트를 먼저 생성해 주세요.' },
+  IMAGE_PASS_INCOMPLETE: { cause: '아직 생성하거나 연결하지 않은 장면 이미지(또는 영상 기준 이미지)가 남아 있습니다.', fix: '모든 장면의 이미지와 영상 기준 이미지를 먼저 완성·연결한 뒤에 동영상 제작으로 넘어갈 수 있습니다.' },
+  MISSING_REFERENCE_IMAGE: { cause: '이 동영상 장면의 기준 이미지가 아직 준비되지 않았습니다.', fix: '「기준 이미지 먼저 만들기」나 「파일 선택 / 드래그해서 연결」로 기준 이미지를 먼저 연결하거나, 「… → 텍스트만으로 동영상 생성」을 선택해 주세요.' },
   TOOL_MODE_SELECT_FAILED: { cause: 'Gemini 입력창에서 동영상/음악 만들기 도구를 자동으로 켜지 못했습니다.', fix: 'Gemini 탭에서 입력창 왼쪽 `+`를 눌러 `동영상 만들기` 또는 `음악 만들기`를 직접 선택한 뒤 「다시 시도」를 눌러 주세요.' },
   TOOL_MODE_CLEAR_FAILED: { cause: 'Gemini 입력창에 켜져 있던 동영상/이미지/음악 도구를 자동으로 끄지 못했습니다.', fix: '입력창 아래 도구 칩의 닫기(X)를 눌러 해제한 뒤 「다시 시도」를 눌러 주세요.' },
-  IMAGE_ATTACH_FAILED: { cause: '기준 이미지를 Gemini 입력창에 자동으로 첨부하지 못했습니다.', fix: '이미지를 직접 붙여넣거나 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.' },
+  IMAGE_ATTACH_FAILED: { cause: '공통 스타일 참조 또는 장면 기준 이미지를 Gemini 입력창에 자동으로 첨부하지 못했습니다(일부 첨부 누락 포함).', fix: '「영상 제작 준비」에서 참조 파일들을 탐색기에서 열어 Gemini 입력창에 직접 첨부한 뒤 진행하거나, 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.' },
+  ATTACHMENT_COUNT_MISMATCH: { cause: '요청한 첨부 파일 수와 Gemini 입력창에서 확인된 첨부 미리보기 수가 일치하지 않아 전송을 보류했습니다.', fix: 'Gemini 입력창에 공통 참조 시트와 이번 장면 기준 이미지가 모두 첨부되었는지 확인한 뒤 다시 시도해 주세요.' },
+  ATTACHMENT_CHUNK_FAILED: { cause: '대용량 참조 이미지를 분할 전송하는 중 일부 조각이 누락되었거나 체크섬이 일치하지 않습니다.', fix: 'Chrome 확장 연결을 확인하고 다시 시도하거나, 「영상 제작 준비」에서 파일을 수동 첨부해 주세요.' },
   ORIGINAL_TEXT_MISSING: { cause: '제미나이 응답에서 작품 원문을 찾지 못했습니다.', fix: 'Gemini 탭의 답변을 확인한 뒤 다시 시도하거나, 파일을 첨부하거나 본문을 직접 붙여넣어 주세요.' }
 };
 

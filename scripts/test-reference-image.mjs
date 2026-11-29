@@ -18,6 +18,9 @@ const {
   toImageDataUrl
 } = loadTS(join(root, 'src/main/gemini/encode-reference-image.ts'));
 const { ERROR_GUIDE, makeVideoGenerationPrompt } = loadTS(join(root, 'src/shared/gemini-analysis.ts'));
+const { inspectImagePass, planMediaBatch } = loadTS(join(root, 'src/shared/media-batch.ts'));
+const { collectProjectSceneImages, computeReferenceSetCacheKey, isReferenceSheetCacheValid, planReferenceSheets } = loadTS(join(root, 'src/shared/reference-sheets.ts'));
+const { buildVideoAttachmentsForScene, decodePngBuffer, renderContactSheetPng } = loadTS(join(root, 'src/main/gemini/contact-sheet.ts'));
 
 const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -144,6 +147,157 @@ await test('resize 없이 안전 상한을 넘으면 거부', async () => {
     () => encodeReferenceImageForNativeMessaging({ buffer: huge, mimeType: 'image/jpeg', name: 'big.jpg' }),
     /너무 큽니다/
   );
+});
+
+await test('[이미지, 영상, 이미지, 영상, 이미지] 순서: 이미지 5건(S02/S04는 기준 이미지) 완료 후에만 영상 2건 계획 및 빈 이미지 프롬프트 허점 차단', () => {
+  const p = makeProject('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', { ...DEFAULT_BRIEF, title: '시나리오 순서 테스트', originalText: '본문', aspectRatio: '16:9' });
+  const kinds = ['image', 'video', 'image', 'video', 'image'];
+  p.scenes = kinds.map((k, idx) => {
+    const id = `S0${idx + 1}`;
+    return {
+      id,
+      title: `장면 ${id}`,
+      narration: '본문',
+      visual: '묘사',
+      durationSec: 6,
+      kind: k,
+      imagePrompt: `img prompt ${id}`,
+      videoPrompt: k === 'video' ? `vid prompt ${id}` : '',
+      negativePrompt: '',
+      assetId: null,
+      status: 'ready'
+    };
+  });
+  const plan = planMediaBatch(p, { music: false });
+  assert.deepEqual(
+    plan.map(s => `${s.kind}:${s.sceneId}`),
+    ['image:S01', 'reference:S02', 'image:S03', 'reference:S04', 'image:S05', 'video:S02', 'video:S04']
+  );
+
+  // S04(영상 장면)의 imagePrompt가 비어 있어도 기준 이미지가 없으면 inspectImagePass가 차단하고 planMediaBatch도 reference 단계를 누락하지 않음
+  p.scenes[3].imagePrompt = '   ';
+  const planWithEmptyRefPrompt = planMediaBatch(p, { music: false });
+  assert.ok(planWithEmptyRefPrompt.some(s => s.kind === 'reference' && s.sceneId === 'S04'));
+  const check = inspectImagePass(p);
+  assert.equal(check.ready, false);
+  const s04Missing = check.missingScenes.find(m => m.sceneId === 'S04');
+  assert.equal(s04Missing.missingReason, 'NO_IMAGE_PROMPT');
+});
+
+await test('참조 이미지 1~4장: 개별 참조 + 장면 기준 이미지가 중복 없이 최대 5장 이내로 조립됨', async () => {
+  const p = makeProject('cccccccc-cccc-cccc-cccc-cccccccccccc', { ...DEFAULT_BRIEF, title: '4장 이하 개별 참조', originalText: '본문', aspectRatio: '16:9' });
+  p.scenes = ['S01', 'S02', 'S03', 'S04'].map((id, i) => ({
+    id,
+    title: id,
+    narration: '본문',
+    visual: '묘사',
+    durationSec: 5,
+    kind: i === 1 ? 'video' : 'image',
+    imagePrompt: `img ${id}`,
+    videoPrompt: i === 1 ? `vid ${id}` : '',
+    negativePrompt: '',
+    assetId: `asset-${id}`,
+    referenceImageAssetId: `asset-${id}`,
+    status: 'complete'
+  }));
+  p.assets = p.scenes.map(s => ({
+    id: `asset-${s.id}`,
+    kind: 'image',
+    name: `${s.id}_image.png`,
+    relativePath: `assets/image/${s.id}_image.png`,
+    bytes: TINY_PNG.byteLength,
+    importedAt: '2026-11-29T00:00:00.000Z'
+  }));
+
+  const plan = planReferenceSheets(p);
+  assert.equal(plan.mode, 'individual');
+  const built = await buildVideoAttachmentsForScene(p, 'S02', {
+    async readAssetBuffer() { return TINY_PNG; },
+    async encodeImage(inp) { return encodeReferenceImageForNativeMessaging(inp); }
+  });
+  assert.equal(built.attachments.length, 4, 'S01, S03, S04 공통 참조 3장 + S02 기준 이미지 1장 = 4장 (중복 제거)');
+  assert.ok(built.attachments.length <= 5);
+  const last = built.attachments[built.attachments.length - 1];
+  assert.equal(last.role, 'scene-reference');
+  assert.equal(last.sceneId, 'S02');
+  assert.equal(last.name, 'S02_image.png');
+});
+
+await test('참조 이미지 5~20장 이상: 모든 이미지를 빠짐없이 포함하는 참조 시트(contact sheet) 생성 + 원본 기준 이미지 별도 첨부 + 캐시 무효화 + 일관성 경고', async () => {
+  const p = makeProject('dddddddd-dddd-dddd-dddd-dddddddddddd', { ...DEFAULT_BRIEF, title: '다수 장면 시트', originalText: '본문', aspectRatio: '16:9' });
+  // 8장 장면 구성
+  p.scenes = Array.from({ length: 8 }, (_, i) => {
+    const id = `S${String(i + 1).padStart(2, '0')}`;
+    return {
+      id,
+      title: `장면 ${id}`,
+      narration: '본문',
+      visual: '묘사',
+      durationSec: 5,
+      kind: i === 3 ? 'video' : 'image',
+      imagePrompt: `img ${id}`,
+      videoPrompt: i === 3 ? `vid ${id}` : '',
+      negativePrompt: '',
+      assetId: `asset-${id}`,
+      referenceImageAssetId: `asset-${id}`,
+      status: 'complete'
+    };
+  });
+  p.assets = p.scenes.map(s => ({
+    id: `asset-${s.id}`,
+    kind: 'image',
+    name: `${s.id}_image.png`,
+    relativePath: `assets/image/${s.id}_image.png`,
+    bytes: TINY_PNG.byteLength,
+    importedAt: '2026-11-29T00:00:00.000Z'
+  }));
+
+  let savedSheets = [];
+  const built = await buildVideoAttachmentsForScene(p, 'S04', {
+    async readAssetBuffer() { return TINY_PNG; },
+    async encodeImage(inp) { return encodeReferenceImageForNativeMessaging(inp); },
+    async saveReferenceSheets(sheets) {
+      savedSheets = sheets;
+      p.referenceSheets = sheets.map(x => x.record);
+    }
+  });
+
+  assert.ok(built.sheets.length >= 1 && built.sheets.length <= 4, '참조 시트는 1~4장 생성');
+  assert.ok(built.attachments.length <= 5, '총 첨부 이미지 수는 5장 이하');
+  const coveredScenes = new Set(built.sheets.flatMap(sh => sh.sceneIds));
+  assert.equal(coveredScenes.size, 8, '8개 장면 이미지가 하나도 빠짐없이 시트에 모두 포함되어야 함');
+  const sceneRefAtt = built.attachments.find(a => a.role === 'scene-reference');
+  assert.ok(sceneRefAtt);
+  assert.equal(sceneRefAtt.name, 'S04_image.png');
+  assert.equal(p.scenes[3].referenceImageAssetId, 'asset-S04', '원본 referenceImageAssetId가 시트 ID로 바뀌면 안 됨');
+
+  // 생성된 PNG가 실제 유효한 PNG인지 디코딩 확인
+  assert.ok(savedSheets.length > 0);
+  const decodedSheet = decodePngBuffer(savedSheets[0].buffer);
+  assert.ok(decodedSheet && decodedSheet.width > 100 && decodedSheet.height > 100);
+
+  // 캐시 유효성 확인 및 프롬프트 변경 시 캐시 무효화 확인
+  assert.equal(isReferenceSheetCacheValid(p), true);
+  p.scenes[0].imagePrompt = 'changed prompt invalidates cache';
+  assert.equal(isReferenceSheetCacheValid(p), false);
+
+  // 45장 이상(시트당 >9장)일 때 일관성 저하 위험 경고 노출 확인
+  const pMany = structuredClone(p);
+  pMany.scenes = Array.from({ length: 40 }, (_, i) => {
+    const id = `S${String(i + 1).padStart(2, '0')}`;
+    return {
+      id, title: id, narration: '본문', visual: '묘사', durationSec: 5, kind: i === 0 ? 'video' : 'image',
+      imagePrompt: `img ${id}`, videoPrompt: i === 0 ? 'vid' : '', negativePrompt: '',
+      assetId: `asset-${id}`, referenceImageAssetId: `asset-${id}`, status: 'complete'
+    };
+  });
+  pMany.assets = pMany.scenes.map(s => ({
+    id: `asset-${s.id}`, kind: 'image', name: `${s.id}_image.png`, relativePath: `assets/image/${s.id}_image.png`, bytes: 10, importedAt: ''
+  }));
+  const planMany = planReferenceSheets(pMany);
+  assert.equal(planMany.totalImages, 40);
+  assert.equal(planMany.sheetGroups.flat().length, 40, '40장 모두 포함');
+  assert.ok(planMany.qualityWarning && planMany.qualityWarning.includes('일관성'), '과밀 시트 경고 노출');
 });
 
 console.log(`reference-image tests: ${checks} passed`);

@@ -1057,22 +1057,54 @@
 
     function hasAttachedPreview(area, fileName) {
       const root = area || doc;
-      if (queryAllDeep(root, '[data-gomo-attached]').length) return true;
+      const want = normalize(fileName || '');
+      const tagged = queryAllDeep(root, '[data-gomo-attached]');
+      if (tagged.length) {
+        if (!want) return true;
+        for (const el of tagged) {
+          const t = normalize((el.getAttribute && (el.getAttribute('data-gomo-file') || el.getAttribute('aria-label') || el.getAttribute('title') || '')) || elementText(el) || '');
+          const img = el.querySelector && el.querySelector('img');
+          const alt = normalize((img && img.getAttribute && img.getAttribute('alt')) || '');
+          if (!t && !alt) return true;
+          if ((t && (t === want || t.includes(want))) || (alt && (alt === want || alt.includes(want)))) return true;
+        }
+      }
       const imgs = queryAllDeep(root, 'img');
       for (const img of imgs) {
         const src = (img.getAttribute && img.getAttribute('src')) || img.src || '';
-        if (/^(blob:|data:)/i.test(src)) return true;
+        const alt = normalize((img.getAttribute && img.getAttribute('alt')) || '');
+        if (/^(blob:|data:)/i.test(src)) {
+          if (!want || !alt || alt === want || alt.includes(want)) return true;
+        }
       }
-      const want = normalize(fileName || '');
       if (!want) return false;
       const chips = queryAllDeep(root, 'button, [role="button"], [class*="chip"], [class*="attachment"], [class*="preview"], [class*="thumbnail"], span, div');
       for (const el of chips) {
         const t = normalize((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-tooltip') || '')) || elementText(el) || '');
         if (!t) continue;
         if (t === want || t.includes(want)) return true;
-        if (/(첨부 제거|첨부 삭제|remove attachment|remove file|detach file)/i.test(t)) return true;
+        if (/(첨부 제거|첨부 삭제|remove attachment|remove file|detach file)/i.test(t) && !tagged.length && !imgs.length) return true;
       }
       return false;
+    }
+
+    /** 현재 입력 영역(composerArea)에 붙어 있는 총 첨부 미리보기 개수를 센다 */
+    function countAttachedPreviews(area) {
+      const root = area || doc;
+      const tagged = queryAllDeep(root, '[data-gomo-attached]');
+      if (tagged.length > 0) return tagged.length;
+      let blobImgs = 0;
+      for (const img of queryAllDeep(root, 'img')) {
+        const src = (img.getAttribute && img.getAttribute('src')) || img.src || '';
+        if (/^(blob:|data:)/i.test(src)) blobImgs++;
+      }
+      if (blobImgs > 0) return blobImgs;
+      let removeBtns = 0;
+      for (const el of queryAllDeep(root, 'button, [role="button"]')) {
+        const t = normalize((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '')) || '');
+        if (/(첨부 제거|첨부 삭제|remove attachment|remove file|detach file)/i.test(t)) removeBtns++;
+      }
+      return removeBtns;
     }
 
     function setInputFiles(input, file) {
@@ -1117,35 +1149,42 @@
     }
 
     /**
-     * Gemini 입력창에 기준 이미지를 첨부한다.
+     * Gemini 입력창에 단일 이미지를 첨부한다.
      * 1) input[type=file]  2) paste  3) drag/drop
-     * 미리보기가 확인되지 않으면 실패(텍스트만 보내지 않음).
+     * 미리보기 개수 증가 또는 해당 파일명 미리보기가 확인되지 않으면 실패(텍스트만 보내지 않음).
      */
-    async function attachImageToComposer(composer, area, referenceImage) {
+    async function attachImageToComposer(composer, area, referenceImage, prevCount) {
       const file = fileFromReferenceImage(referenceImage);
       if (!file) {
         return { ok: false, errorCode: 'IMAGE_ATTACH_FAILED', method: null, message: '기준 이미지 데이터가 올바르지 않습니다.' };
       }
       const scope = area || findComposerArea(composer) || composer;
       const waitMs = timing.attachWaitMs || 2500;
-      const check = () => hasAttachedPreview(scope, file.name || referenceImage.name);
+      const before = typeof prevCount === 'number' ? prevCount : countAttachedPreviews(scope);
+      const targetName = file.name || referenceImage.name;
+      const check = () => {
+        const nowCount = countAttachedPreviews(scope);
+        if (nowCount > before) return true;
+        if (before === 0 && hasAttachedPreview(scope, targetName)) return true;
+        return false;
+      };
 
       const inputs = queryAllDeep(scope, 'input[type="file"]');
       for (const input of inputs) {
         try { setInputFiles(input, file); } catch { continue; }
-        if (await waitFor(check, waitMs)) return { ok: true, method: 'file-input' };
+        if (await waitFor(check, waitMs)) return { ok: true, method: 'file-input', count: countAttachedPreviews(scope) };
       }
 
       try { if (composer && composer.focus) composer.focus(); } catch { /* ignore */ }
       dispatchPasteOrDrop(composer, 'paste', file);
       if (scope && scope !== composer) dispatchPasteOrDrop(scope, 'paste', file);
-      if (await waitFor(check, waitMs)) return { ok: true, method: 'paste' };
+      if (await waitFor(check, waitMs)) return { ok: true, method: 'paste', count: countAttachedPreviews(scope) };
 
       for (const evName of ['dragenter', 'dragover', 'drop']) {
         dispatchPasteOrDrop(composer, evName, file);
         if (scope && scope !== composer) dispatchPasteOrDrop(scope, evName, file);
       }
-      if (await waitFor(check, waitMs)) return { ok: true, method: 'drop' };
+      if (await waitFor(check, waitMs)) return { ok: true, method: 'drop', count: countAttachedPreviews(scope) };
 
       return {
         ok: false,
@@ -1153,6 +1192,58 @@
         method: null,
         message: '기준 이미지를 Gemini 입력창에 자동으로 첨부하지 못했습니다. 이미지를 직접 붙여넣거나 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.'
       };
+    }
+
+    /**
+     * 다중 이미지(attachments[])를 순서대로 Gemini 입력창에 첨부하고,
+     * 첨부할 때마다 미리보기 개수가 정확히 증가하고 최종 개수가 일치하는지 검증한다.
+     * 예: 2장 첨부 요청 시 1장만 미리보기가 생기면 실패 처리하고 프롬프트를 전송하지 않는다.
+     */
+    async function attachMultipleImagesToComposer(composer, area, attachments) {
+      const list = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+      if (!list.length) return { ok: true, attachedCount: 0, methods: [] };
+      const scope = area || findComposerArea(composer) || composer;
+      const initialCount = countAttachedPreviews(scope);
+      const methods = [];
+
+      // 이미 사용자가 수동으로 동일한 파일들을 모두 첨부해 둔 경우 중복 첨부하지 않고 통과
+      if (initialCount >= list.length) {
+        const allNamedMatch = list.every((att) => hasAttachedPreview(scope, att.name));
+        if (allNamedMatch) {
+          return { ok: true, attachedCount: initialCount, methods: ['already-attached'] };
+        }
+      }
+
+      let expectedCount = initialCount;
+      for (let i = 0; i < list.length; i++) {
+        const att = list[i];
+        const res = await attachImageToComposer(composer, scope, att, expectedCount);
+        if (!res.ok) {
+          return {
+            ok: false,
+            errorCode: 'IMAGE_ATTACH_FAILED',
+            attachedCount: countAttachedPreviews(scope),
+            expectedCount: list.length,
+            failedAttachment: att.name,
+            message: `첨부 파일(${i + 1}/${list.length}: ${att.name})을 Gemini 입력창에 자동으로 첨부하지 못했습니다. 이미지를 직접 붙여넣거나 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.`
+          };
+        }
+        methods.push(res.method);
+        const currentCount = countAttachedPreviews(scope);
+        expectedCount = Math.max(expectedCount + 1, currentCount);
+      }
+
+      const finalCount = countAttachedPreviews(scope);
+      if (finalCount < initialCount + list.length) {
+        return {
+          ok: false,
+          errorCode: 'IMAGE_ATTACH_FAILED',
+          attachedCount: finalCount,
+          expectedCount: list.length,
+          message: `첨부 요청 ${list.length}장 중 ${Math.max(0, finalCount - initialCount)}장만 미리보기가 확인되어 전송을 중단했습니다. 이미지를 직접 붙여넣거나 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.`
+        };
+      }
+      return { ok: true, attachedCount: finalCount, methods };
     }
 
     /**
@@ -1170,7 +1261,12 @@
       if (normalize(composerText(composerHit.el))) return fail('COMPOSER_NOT_EMPTY', 'Gemini 입력창에 작성 중인 내용이 있어 덮어쓰지 않았습니다.', true);
       const composer = composerHit.el;
       const area = findComposerArea(composer);
-      if (params && params.referenceImage) {
+      if (params && Array.isArray(params.attachments) && params.attachments.length > 0) {
+        const attached = await attachMultipleImagesToComposer(composer, area, params.attachments);
+        if (!attached.ok) {
+          return fail(attached.errorCode || 'IMAGE_ATTACH_FAILED', attached.message || '기준 이미지를 Gemini 입력창에 자동으로 첨부하지 못했습니다. 이미지를 직접 붙여넣거나 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.', true);
+        }
+      } else if (params && params.referenceImage) {
         const attached = await attachImageToComposer(composer, area, params.referenceImage);
         if (!attached.ok) return fail('IMAGE_ATTACH_FAILED', attached.message || '기준 이미지를 Gemini 입력창에 자동으로 첨부하지 못했습니다. 이미지를 직접 붙여넣거나 「… → 텍스트만으로 동영상 생성」을 이용해 주세요.', true);
       }
@@ -1944,7 +2040,7 @@
       };
     }
 
-    return { submit, watch, watchImage, watchVideo, watchMusic, collectMedia, findGeneratedImages, findGeneratedMedia, findImageDownloadButton, findMediaDownloadButton, extractImageData, probe, preflight, insertPrompt, extract, locateResponse, snapshot, normalize, blockText, find, findAll, label, ensureToolMode, readActiveToolMode, targetModeForStage, findComposerArea, findToolMenuButton, attachImageToComposer, hasAttachedPreview };
+    return { submit, watch, watchImage, watchVideo, watchMusic, collectMedia, findGeneratedImages, findGeneratedMedia, findImageDownloadButton, findMediaDownloadButton, extractImageData, probe, preflight, insertPrompt, extract, locateResponse, snapshot, normalize, blockText, find, findAll, label, ensureToolMode, readActiveToolMode, targetModeForStage, findComposerArea, findToolMenuButton, attachImageToComposer, attachMultipleImagesToComposer, hasAttachedPreview, countAttachedPreviews };
   }
 
   root.GomoGeminiDom = { createGeminiDom, DEFAULT_TIMING };

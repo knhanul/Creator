@@ -1,5 +1,5 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
-import type {Brief,ProjectSummary,StudioProject} from '../../shared/types';
+import type {AssetKind,Brief,ProjectSummary,StudioProject} from '../../shared/types';
 
 export type Toast={text:string;type:'info'|'success'|'error'};
 export function useStudio(){
@@ -32,10 +32,49 @@ export function useStudio(){
     queue.current=task.catch(err=>{if(notify)flash(err instanceof Error?err.message:String(err),'error');}).finally(()=>setBusy(false));
     return task.catch(err=>{if(notify)return null;throw err;});
   },[flash,refresh]);
-  const importAssets=useCallback(async(targetSceneId?:string)=>{
-    const task=queue.current.then(async()=>{const p=projectRef.current;if(!p)return null;setBusy(true);const result=await window.studio.assets.import(p.id,targetSceneId);if(result){projectRef.current=result;setProject(result);await refresh();flash(targetSceneId?`미디어를 가져와 ${targetSceneId} 장면에 연결했습니다.`:'미디어를 가져왔습니다.','success');}return result;});
-    queue.current=task.catch(err=>flash(String(err),'error')).finally(()=>setBusy(false));
+  const importAssets=useCallback(async(targetSceneId?:string,expectedKind?:AssetKind)=>{
+    const task=queue.current.then(async()=>{
+      const p=projectRef.current;if(!p)return null;
+      setBusy(true);
+      const result=await window.studio.assets.import(p.id,targetSceneId,expectedKind);
+      if(result){
+        projectRef.current=result;setProject(result);await refresh();
+        const sc=targetSceneId?result.scenes.find(s=>s.id===targetSceneId):undefined;
+        const roleLabel=sc?.kind==='video'&&expectedKind==='image'?'영상 기준 이미지로':'미디어로';
+        flash(targetSceneId?`파일을 가져와 ${targetSceneId} 장면에 ${roleLabel} 연결했습니다.`:'미디어를 가져왔습니다.','success');
+      }
+      return result;
+    });
+    queue.current=task.catch(err=>flash(err instanceof Error?err.message:String(err),'error')).finally(()=>setBusy(false));
     return task.catch(()=>null);
+  },[flash,refresh]);
+  const importAssetFilePaths=useCallback(async(filePaths:string[],targetSceneId?:string)=>{
+    const task=queue.current.then(async()=>{
+      const p=projectRef.current;if(!p)return null;
+      setBusy(true);
+      const result=await window.studio.assets.importFilePaths(p.id,filePaths,targetSceneId);
+      if(result){
+        projectRef.current=result;setProject(result);await refresh();
+        flash(targetSceneId?`파일을 ${targetSceneId} 장면에 저장하고 연결했습니다.`:'미디어 파일을 가져왔습니다.','success');
+      }
+      return result;
+    });
+    queue.current=task.catch(err=>flash(err instanceof Error?err.message:String(err),'error')).finally(()=>setBusy(false));
+    return task.catch(()=>null);
+  },[flash,refresh]);
+  const buildReferenceSheets=useCallback(async(options?:{force?:boolean;mode?:'auto'|'split'|'selected'|'quality';prioritySceneIds?:string[]})=>{
+    const p=projectRef.current;if(!p||!window.studio.assets.buildReferenceSheets)return null;
+    try{
+      setBusy(true);
+      const res=await window.studio.assets.buildReferenceSheets(p.id,options);
+      if(res?.project){
+        projectRef.current=res.project;setProject(res.project);await refresh();
+      }
+      return res;
+    }catch(e){
+      flash(e instanceof Error?e.message:String(e),'error');
+      return null;
+    }finally{setBusy(false);}
   },[flash,refresh]);
   const archive=useCallback(async(id:string,value:boolean)=>{try{setBusy(true);await window.studio.projects.archive(id,value);if(projectRef.current?.id===id)close();await refresh();flash(value?'작품을 보관했습니다.':'작품을 복원했습니다.','success');}catch(e){flash(String(e),'error');}finally{setBusy(false);}},[close,refresh,flash]);
   const exportFolder=useCallback(async()=>{const p=projectRef.current;if(!p)return;try{setBusy(true);const out=await window.studio.projects.exportFolder(p.id);if(out)flash(`제작 패키지를 저장했습니다: ${out}`,'success');}catch(e){flash(String(e),'error');}finally{setBusy(false);}},[flash]);
@@ -52,5 +91,5 @@ export function useStudio(){
     return task.catch(()=>false);
   },[close,refresh,flash]);
   const copy=useCallback(async(text:string)=>{try{await window.studio.clipboard.write(text);flash('클립보드에 복사했습니다.','success');}catch(e){flash(String(e),'error');}},[flash]);
-  return {projects,project,loading,busy,toast,setToast,flash,refresh,load,close,create,mutate,importAssets,archive,exportFolder,importProject,copy,current,discardDraft};
+  return {projects,project,loading,busy,toast,setToast,flash,refresh,load,close,create,mutate,importAssets,importAssetFilePaths,buildReferenceSheets,archive,exportFolder,importProject,copy,current,discardDraft};
 }

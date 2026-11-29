@@ -19,19 +19,17 @@ const REF = { name: 'S01_image.png', mimeType: 'image/png', dataUrl: PNG };
 
 function showPreview(doc, area, fileName) {
   const host = area || doc.querySelector('.input-area');
-  let preview = host.querySelector('[data-gomo-attached]');
-  if (!preview) {
-    preview = doc.createElement('div');
-    preview.setAttribute('data-gomo-attached', '1');
-    const img = doc.createElement('img');
-    img.setAttribute('src', 'blob:https://gemini.google.com/fake');
-    img.setAttribute('alt', fileName || 'attachment');
-    preview.appendChild(img);
-    const chip = doc.createElement('span');
-    chip.textContent = fileName || 'S01_image.png';
-    preview.appendChild(chip);
-    host.appendChild(preview);
-  }
+  const preview = doc.createElement('div');
+  preview.setAttribute('data-gomo-attached', '1');
+  preview.setAttribute('data-gomo-file', fileName || 'attachment');
+  const img = doc.createElement('img');
+  img.setAttribute('src', 'blob:https://gemini.google.com/fake-' + Math.random().toString(36).slice(2, 6));
+  img.setAttribute('alt', fileName || 'attachment');
+  preview.appendChild(img);
+  const chip = doc.createElement('span');
+  chip.textContent = fileName || 'S01_image.png';
+  preview.appendChild(chip);
+  host.appendChild(preview);
 }
 
 function setup(simOpts = {}) {
@@ -104,6 +102,51 @@ await test('attachImageToComposer 단독: file input 경로가 method=file-input
   const r = await g.attachImageToComposer(composer, area, REF);
   assert.equal(r.ok, true);
   assert.equal(r.method, 'file-input');
+});
+
+await test('4) 다중 첨부(attachments[]): 참조 시트 + 장면 기준 이미지 2장 모두 미리보기 생성 시에만 전송 성공', async () => {
+  const { g, sim, doc } = setup();
+  const area = doc.querySelector('.input-area');
+  const input = doc.createElement('input');
+  input.type = 'file';
+  area.appendChild(input);
+  let callCount = 0;
+  input.addEventListener('change', () => {
+    callCount++;
+    showPreview(doc, area, callCount === 1 ? 'STYLE_SHEET_01.png' : 'S02_image.png');
+  });
+  const attachments = [
+    { role: 'style-sheet', name: 'STYLE_SHEET_01.png', mimeType: 'image/png', dataUrl: PNG },
+    { role: 'scene-reference', name: 'S02_image.png', mimeType: 'image/png', dataUrl: PNG }
+  ];
+  const r = await g.submit({ prompt: '다중 참조 동영상 요청', marker, stage: 'video', attachments });
+  assert.equal(r.sendState, 'sent', r.message);
+  assert.equal(g.countAttachedPreviews(area), 2);
+  assert.equal(sim.clicks, 1);
+});
+
+await test('5) 첨부 2장 요청 중 1장만 미리보기가 생기면 성공 처리하지 않고 영상 프롬프트를 전송하지 않음', async () => {
+  const { g, sim, doc } = setup();
+  const area = doc.querySelector('.input-area');
+  const input = doc.createElement('input');
+  input.type = 'file';
+  area.appendChild(input);
+  let callCount = 0;
+  input.addEventListener('change', () => {
+    callCount++;
+    // 첫 번째 첨부만 미리보기가 생기고 두 번째 첨부는 UI에서 무시된 상황 시뮬레이션
+    if (callCount === 1) showPreview(doc, area, 'STYLE_SHEET_01.png');
+  });
+  const attachments = [
+    { role: 'style-sheet', name: 'STYLE_SHEET_01.png', mimeType: 'image/png', dataUrl: PNG },
+    { role: 'scene-reference', name: 'S02_image.png', mimeType: 'image/png', dataUrl: PNG }
+  ];
+  const r = await g.submit({ prompt: '일부 첨부 실패 시 보내면 안 됨', marker, stage: 'video', attachments });
+  assert.equal(r.sendState, 'not_sent');
+  assert.equal(r.errorCode, 'IMAGE_ATTACH_FAILED');
+  assert.equal(r.needsUser, true);
+  assert.equal(sim.clicks, 0, '2장 중 1장만 첨부되었으면 전송 버튼을 절대 누르지 않음');
+  assert.equal(sim.sentTexts.length, 0);
 });
 
 console.log(`gemini-attach tests: ${checks} passed`);

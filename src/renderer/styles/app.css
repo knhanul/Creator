@@ -739,3 +739,65 @@ body{min-width:1280px;min-height:720px}
 .media-batch-steps li small{font-weight:400;opacity:.85}
 .media-batch-steps li.kind-video,.media-batch-steps li.kind-music{background:var(--color-hover);color:var(--color-text-secondary)}
 .media-batch-steps li+li::before{content:'→ ';color:var(--color-text-muted);font-weight:400}
+
+/* ── 이미지→동영상 2단계 제작 자동화 · 수동 복구 · 공통 시각 참조 시트 UI ── */
+.media-workflow-bar{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin:0;padding:0;list-style:none}
+.media-workflow-bar .wf-step{padding:7px 10px;border-radius:8px;border:1px solid var(--color-border);background:var(--color-surface);color:var(--color-text-muted);font-size:11px;font-weight:650;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.media-workflow-bar .wf-step.is-done{border-color:var(--color-success);background:var(--color-success-soft);color:var(--color-success)}
+.media-workflow-bar .wf-step.is-current{border-color:var(--color-primary);background:var(--color-primary-soft);color:var(--color-primary);font-weight:750}
+
+.scene-image-gen-row.is-drag-over{border-color:var(--color-primary);background:var(--color-primary-soft);box-shadow:0 0 0 2px var(--color-primary)}
+.scene-dual-thumbs{display:flex;gap:6px;flex:0 0 auto}
+.scene-thumb-box{position:relative;width:86px;height:68px;border-radius:8px;overflow:hidden;border:1px solid var(--color-border);background:var(--color-hover);cursor:pointer}
+.scene-thumb-box .media-placeholder{min-height:0;font-size:9px;gap:3px}
+.scene-thumb-box .thumb-badge{position:absolute;left:4px;bottom:4px;padding:1px 5px;border-radius:4px;background:rgba(15,23,42,.72);color:#fff;font-size:9px;font-weight:650}
+
+.scene-quick-import-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px}
+.scene-quick-import-row .btn-sm{height:25px;padding:0 8px;font-size:10.5px}
+.drop-hint-inline{font-size:10.5px;color:var(--color-text-muted)}
+
+.scene-guide-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.scene-guide-title-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.scene-guide-steps{font-size:11px;color:var(--color-text);background:var(--color-surface);border:1px solid var(--color-border);border-radius:7px;padding:6px 9px;margin:2px 0}
+.guide-fix{display:block;font-size:10.5px;color:var(--color-text-secondary);line-height:1.45}
+.guide-raw-details{margin-top:4px;font-size:10.5px;color:var(--color-text-muted)}
+.guide-raw-details summary{cursor:pointer;font-weight:600}
+.guide-raw-details pre{margin:4px 0 0;padding:8px;border-radius:6px;background:var(--color-input-bg);border:1px solid var(--color-border);max-height:140px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:10px}
+
+.style-ref-card{margin-bottom:16px;display:flex;flex-direction:column;gap:12px}
+.style-ref-controls{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.style-ref-mode-select{display:flex;flex-direction:column;gap:4px;flex:1;min-width:260px;font-size:11px;font-weight:650;color:var(--color-text-secondary)}
+.style-ref-inclusion{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:8px;background:var(--color-surface-raised);border:1px solid var(--color-border);font-size:11.5px;color:var(--color-text-secondary)}
+.missing-scenes-text{color:var(--color-warning)}
+.sheet-priority-row{display:flex;flex-direction:column;gap:6px}
+.sheet-priority-chips{display:flex;flex-wrap:wrap;gap:6px}
+.sheet-priority-chips button.chip{border:1px solid var(--color-border);cursor:pointer}
+
+.reference-sheet-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
+.reference-sheet-item{border:1px solid var(--color-border);border-radius:9px;background:var(--color-surface-raised);overflow:hidden;display:flex;flex-direction:column}
+.reference-sheet-thumb{height:132px;background:#181c22;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.reference-sheet-thumb img{width:100%;height:100%;object-fit:contain}
+.reference-sheet-meta{padding:9px 11px;display:flex;flex-direction:column;gap:4px;font-size:11px}
+
+.video-prep-details .video-prep-body{padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.video-prep-row{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.video-prep-row label{display:flex;flex-direction:column;gap:4px;font-size:11px;font-weight:650;min-width:220px}
+.video-prep-checklist{margin:0;padding-left:18px;font-size:11.5px;line-height:1.7;color:var(--color-text-secondary)}
+.video-prep-checklist li.is-ok{color:var(--color-success)}
+.video-prep-checklist li.is-warn{color:var(--color-warning)}
+.video-prep-prompt-preview{margin:0;padding:10px 12px;border-radius:8px;border:1px solid var(--color-border);background:var(--color-input-bg);max-height:220px;overflow:auto;font-size:11px;line-height:1.6;white-space:pre-wrap}
+
+.recent-download-list{display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto}
+.recent-download-item{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:9px;border:1px solid var(--color-border);background:var(--color-surface);cursor:pointer}
+.recent-download-item:hover{background:var(--color-hover)}
+.recent-download-item.is-selected{border-color:var(--color-primary);background:var(--color-primary-soft)}
+.recent-download-item input{width:auto;margin:0}
+.recent-download-thumb{width:64px;height:48px;flex:0 0 64px;border-radius:6px;overflow:hidden;border:1px solid var(--color-border);background:var(--color-hover);display:grid;place-items:center}
+.recent-download-thumb img{width:100%;height:100%;object-fit:cover}
+.recent-download-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.recent-download-info strong{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recent-download-badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
+
+.drop-preview-box{display:flex;align-items:center;gap:14px;padding:12px;border-radius:10px;border:1px solid var(--color-border);background:var(--color-surface-raised)}
+.drop-preview-img{width:120px;height:86px;flex:0 0 120px;border-radius:8px;overflow:hidden;border:1px solid var(--color-border);background:var(--color-hover)}
+.drop-preview-img img{width:100%;height:100%;object-fit:contain}
