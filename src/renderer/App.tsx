@@ -235,7 +235,7 @@ function App(){
         <button className={view==='projects'?'active':''} onClick={()=>go('projects')}><Layers3 size={18}/> 내 작품</button>
         {project&&<>
           <div className="nav-sep"/>
-          {STAGE_ORDER.map(st=><button key={st} className={view===st?'active':''} onClick={()=>go(st)}>{iconFor[st]&&<iconFor[st] size={18}/>} {STEP_TITLES[st]}</button>)}
+          {STAGE_ORDER.map(st=>{const Icon=iconFor[st];return <button key={st} className={view===st?'active':''} onClick={()=>go(st)}>{Icon&&<Icon size={18}/>} {STEP_TITLES[st]}</button>;})}
         </>}
         <div className="nav-sep"/>
         <button className={view==='settings'?'active':''} onClick={()=>go('settings')}><Settings2 size={18}/> 설정</button>
