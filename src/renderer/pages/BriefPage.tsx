@@ -10,7 +10,7 @@ import {ORIGINAL_FILE_HINT,ORIGINAL_FILE_LABEL,isSupportedOriginalFileName} from
 import {sourceResultFromGemini} from '../../shared/gemini-source';
 import {BIBLE_EDITION_CHOICES,normalizeBibleTranslationId,toCatalogBibleTranslationId} from '../../shared/bible-catalog';
 import {guideFor,phaseView} from '../../shared/gemini-analysis';
-import {OriginalSourcePanel,type ApprovedOriginalPayload} from '../components/OriginalSourcePanel';
+import {OriginalSourcePanel,RightsStatusRibbon,type ApprovedOriginalPayload} from '../components/OriginalSourcePanel';
 import {ActionBar,DocHeader,StepLayout,type SaveState} from '../components/Shell';
 import {ProjectPropsPanel} from '../components/ProjectPanel';
 import {Button,Field,Tag} from '../components/UI';
@@ -325,13 +325,16 @@ export function BriefPage({project,flash,saveState,panelOpen,onTogglePanel,regis
       </div>}
 
       {meta&&<div className={`original-summary ${summaryOpen?'open':''}`}>
-        <button type="button" className="original-summary-line" aria-expanded={summaryOpen} onClick={()=>setSummaryOpen(v=>!v)}>
-          {summaryOpen?<ChevronDown size={14}/>:<ChevronRight size={14}/>}
-          <strong>기준 원문 v{meta.version}</strong>
-          <span>{meta.providerName}{meta.edition&&meta.edition!==meta.providerName?` · ${meta.edition}`:''}</span>
-          <span className="muted-text">확정 {formatDate(meta.approvedAt)}</span>
-          <span className="summary-more">{summaryOpen?'접기':'자세히'}</span>
-        </button>
+        <div className="original-summary-head">
+          <button type="button" className="original-summary-line" aria-expanded={summaryOpen} onClick={()=>setSummaryOpen(v=>!v)}>
+            {summaryOpen?<ChevronDown size={14}/>:<ChevronRight size={14}/>}
+            <strong>기준 원문 v{meta.version}</strong>
+            <span>{meta.providerName}{meta.edition&&meta.edition!==meta.providerName?` · ${meta.edition}`:''}</span>
+            <span className="muted-text">확정 {formatDate(meta.approvedAt)}</span>
+            <span className="summary-more">{summaryOpen?'접기':'자세히'}</span>
+          </button>
+          {meta.rights && <RightsStatusRibbon rights={meta.rights}/>}
+        </div>
         {summaryOpen&&<div className="original-summary-body">
           <div className="original-summary-tags">
             <Tag tone="muted">{meta.title||'제목 미기재'} · {meta.author||'저자 미기재'}{meta.translator?` (역: ${meta.translator})`:''}</Tag>

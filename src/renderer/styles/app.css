@@ -351,6 +351,17 @@
 .source-review-head h3 { font-size: 17px; color: var(--color-text); margin-bottom: 5px; }
 .source-review-meta { font-size: 12px; color: var(--color-text-secondary); line-height: 1.6; }
 .source-url-link { margin-top: 6px; display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: transparent; color: var(--color-primary); font-size: 11px; text-decoration: underline; word-break: break-all; text-align: left; }
+.rights-ribbon { position: relative; display: inline-flex; flex-shrink: 0; }
+.rights-ribbon-trigger { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; list-style: none; }
+.rights-ribbon-trigger::-webkit-details-marker { display: none; }
+.rights-ribbon-trigger > span { color: var(--color-text-muted); font-size: 10px; }
+.rights-ribbon-popover { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; width: min(340px, calc(100vw - 32px)); max-height: 45vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--color-border-strong); border-radius: 9px; background: var(--color-surface-raised); box-shadow: 0 8px 24px rgb(15 23 42 / 18%); color: var(--color-text-secondary); font-size: 11px; line-height: 1.6; }
+.rights-ribbon-popover > strong { display: block; margin-bottom: 5px; color: var(--color-text); font-size: 12px; }
+.rights-ribbon-popover p { margin: 5px 0 0; }
+.rights-ribbon-popover b { color: var(--color-text); }
+.rights-ribbon-popover ul { margin: 4px 0 0; padding-left: 18px; }
+.rights-ribbon-review { margin-top: 8px; padding: 7px 9px; border-radius: 7px; background: var(--color-warning-soft); }
+.rights-ribbon-note { color: var(--color-text-muted); }
 
 .rights-box, .verify-box, .compare-box, .original-preview-wrap { padding: 13px 15px; border-radius: 10px; border: 1px solid var(--color-border); background: var(--color-surface); display: flex; flex-direction: column; gap: 9px; }
 .rights-box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -593,7 +604,8 @@ body{min-width:1280px;min-height:720px}
 .bible-inline .source-tab-body{gap:8px}
 .bible-inline .source-alert{padding:7px 10px;font-size:11px}
 .original-summary{border:1px solid var(--color-border);border-radius:8px;background:var(--color-primary-soft);flex-shrink:0}
-.original-summary-line{display:flex;align-items:center;gap:8px;width:100%;border:0;background:transparent;padding:6px 10px;font-size:12px;color:var(--color-text);text-align:left}
+.original-summary-head{display:flex;align-items:center;gap:8px;padding-right:8px}
+.original-summary-line{display:flex;align-items:center;gap:8px;flex:1;min-width:0;width:auto;border:0;background:transparent;padding:6px 10px;font-size:12px;color:var(--color-text);text-align:left}
 .original-summary-line>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .summary-more{margin-left:auto;color:var(--color-primary);font-size:11px;font-weight:700}
 .original-summary-body{padding:0 12px 10px 32px;font-size:11px;color:var(--color-text-secondary);display:flex;flex-direction:column;gap:8px}

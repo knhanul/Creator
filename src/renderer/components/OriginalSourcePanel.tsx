@@ -30,6 +30,7 @@ import type { GeminiJobRecord, Genre } from '../../shared/types';
 import { guideFor, phaseView } from '../../shared/gemini-analysis';
 import { makeSourceLookupPrompt, sourceResultFromGemini, type SourceLookupQuery } from '../../shared/gemini-source';
 import { GENRES } from '../../shared/workflow';
+import { RIGHTS_STATUS_META } from '../../shared/copyright';
 import {
   BIBLE_BOOKS,
   BIBLE_TRANSLATIONS,
@@ -107,6 +108,30 @@ function computeReviewStatus(res: OriginalFetchResult): UiStatus {
   if (!res.ok || !res.originalText) return 'idle';
   if (res.verification && res.verification.issues.some(i => i.severity === 'error')) return 'text_review';
   return 'ready';
+}
+
+export function RightsStatusRibbon({ rights }: { rights: RightsEvidence }) {
+  const meta = RIGHTS_STATUS_META[rights.status];
+  return (
+    <details className="rights-ribbon">
+      <summary className="rights-ribbon-trigger" title="저작권 정보 상세 보기">
+        <Tag tone={meta.tone}>{meta.shortLabel}</Tag>
+        <span>상세</span>
+      </summary>
+      <div className="rights-ribbon-popover">
+        <strong>{meta.label}</strong>
+        <p>{meta.description}</p>
+        <p><b>판정 근거</b> {rights.basis}</p>
+        {rights.reviewItems.length > 0 && (
+          <div className="rights-ribbon-review">
+            <b>검토 항목</b>
+            <ul>{rights.reviewItems.map((item, index) => <li key={index}>{item}</li>)}</ul>
+          </div>
+        )}
+        <p className="rights-ribbon-note">이용 가능 여부는 직접 확인하세요.</p>
+      </div>
+    </details>
+  );
 }
 
 const ACTIVE_JOB_STATES = new Set(['queued', 'dispatching', 'waiting', 'cancelling']);
@@ -920,6 +945,7 @@ export function OriginalSourcePanel({
             <div>
               <div className="eyebrow">ORIGINAL SOURCE REVIEW</div>
               <h3>{fetched.title || '제목 미확인'}</h3>
+              {fetched.rights && <RightsStatusRibbon rights={fetched.rights} />}
               <div className="source-review-meta">
                 <span>저자: <b>{fetched.author || '미확인'}</b></span>
                 {fetched.translator && <span> · 번역자: <b>{fetched.translator}</b></span>}
