@@ -18,19 +18,28 @@ ORIGINAL_TEXT
 
 /** 화면 비율별 연출 가이드 */
 const FORMAT_GUIDE = (ratio: string) => {
-  if (ratio === '9:16') return `[\uc20f\uce20(세\ub85c\ud615) \uc5f0\ucd9c \uac00\uc774\ub4dc]
-- \uc138\ub85c \uad6c\ub3c4\uc5d0 \ub9de\uac8c \uc8fc\uc778\uacf5\u00b7\uc911\uc2ec \ub300\uc0c1\uc744 \ud654\uba74 \uc911\uc559\uc5d0 \ubc30\uce58\ud558\uace0, \ucda4 \ub9ac\ub4ec\uc740 \ube60\ub974\uace0 \ub3d9\uc801\uc73c\ub85c.
-- \ud074\ub85c\uc988\uc5c5\u00b7\ubc18\uc2e0 \uc0f7\uc744 \uc790\uc8fc \uc0ac\uc6a9. \uad11\ud65c \uc2e0\uc744 \ubcf4\uc5ec\uc8fc\ub294 \ub113\uc740 \uad6c\ub3c4\ub294 \ud53c\ud558\ub77c.
-- \uc790\ub9c9\u00b7\ud14d\uc2a4\ud2b8 \uc548\uc804 \uc601\uc5ed(\ud654\uba74 \uc0c1\ud558 20% \ub0b4\uc678)\uc744 \ube44\uc6cc \ub450\uc138\uc694.
-- \uc804\uccb4 \uae38\uc774\ub294 15~60\ucd08 \uad8c\uc7a5. \uc7a5\uba74 \uc218\ub294 3~6\uac1c\ub85c \ub2e8\ucd9c.
-- \uc6c0\uc9c1\uc784\uc740 \uc138\ub85c \uc911\uc2ec(\uc704\uc544\ub798 \uc774\ub3d9, \ud655\ub300\u00b7\ucd95\uc18c)\uc744 \uc6b0\uc120.
+  if (ratio === '9:16') return `[숏츠(세로형) 연출 가이드]
+- 세로 구도에 맞게 주인공·중심 대상을 화면 중앙에 배치하고, 춤 리듬은 빠르고 동적으로.
+- 클로즈업·반신 샷을 자주 사용. 광활 신을 보여주는 넓은 구도는 피하라.
+- 자막·텍스트 안전 영역(화면 상하 20% 내외)을 비워 두세요.
+- 전체 길이는 15~60초 권장. 장면 수는 3~6개로 단출.
+- 움직임은 세로 중심(위아래 이동, 확대·축소)을 우선.
 `;
-  if (ratio === '16:9') return `[\uc77c\ubc18 \uc720\ud29c\ube0c(\uac00\ub85c\ud615) \uc5f0\ucd9c \uac00\uc774\ub4dc]
-- \uc2dc\ub124\ub9c8\ud2f1\ud55c \ub113\uc740 \uad6c\ub3c4, \ud658\uacbd\u00b7\ub300\uae30\uac10 \uc788\ub294 \uc0f7 \uc790\uc8fc \uc0ac\uc6a9.
-- \ub290\ub9b0 \ud328\ub2dd\uacfc \ud3c9\uc628\ud55c \uc6c0\uc9c1\uc784 \uc6b0\uc120.
+  if (ratio === '16:9') return `[일반 유튜브(가로형) 연출 가이드]
+- 시네마틱한 넓은 구도, 환경·대기감 있는 샷 자주 사용.
+- 느린 패닝과 평온한 움직임 우선.
 `;
   return '';
 };
+
+/** 편집실(VideoComposer)에서 실제로 지원하는 효과만 사용 */
+const EDITOR_SUPPORTED = `[편집실 지원 효과 — 이부만 사용하세요]
+화면 움직임(motion): static(none), zoom_in, zoom_out, pan_left, pan_right, pan_up, pan_down, focus_in, focus_out, drift, ken_burns(→zoom_in으로 처리)
+분위기 효과(overlay): none, light_rays, glow, sparkle, dust, petals, vignette
+색감(tone): none, warm, cool, golden, dusk, night, bright, sepia, mono
+전환(transitionIn): cut(none), fade(crossfade), fade_black(fadeblack)
+⚠ 위 목록에 없는 효과(예: snow, rain, fog, stars, circle_open, wipe, slide 등)는 제안하지 마세요.
+추천 프리셋 예시: 숏츠 빠른 컷 = zoom_in(아주 약) + 짧은 fade / 드라마틱 = ken_burns + glow(강) + dusk`;
 
 /** 효과 연출 원칙 — 적은 이미지로 동영상처럼 보이게 */
 const MOTION_PRINCIPLES = `[효과 연출 원칙: 적은 미디어로 동영상처럼]
@@ -62,19 +71,20 @@ export function makeAIPrompt(p:StudioProject, stage:AIStage):string {
 styles/directions는 각각 3개, keywords는 3~6개로 작성하세요.`;
   if(stage==='storyboard') { const style=p.analysis?.styles.find(x=>x.id===p.selection.styleId),direction=p.analysis?.directions.find(x=>x.id===p.selection.directionId); const bible=p.analysis?.visualBible; return `${intro}
 ${formatGuide}
+${EDITOR_SUPPORTED}
 선택한 화풍: ${style?.label||'미선택'} — ${style?.description||''}
 선택한 연출 방향: ${direction?.label||'미선택'} — ${direction?.description||''}
 ${p.analysis?.emotionArc?.length?`정서 흐름: ${p.analysis.emotionArc.join(' → ')}\n`:''}${bible?.motionStyle?`움직임 원칙: ${bible.motionStyle}\n`:''}${bible?.lighting?`빛 흐름: ${bible.lighting}\n`:''}
-[임무] 원문을 순서대로 누락 없이 낭독할 수 있도록 장면으로 나누고, 장면마다 화면 효과까지 설계한 스토리보드를 만드세요.
+[임무] 원문을 순서대로 누락 없이 낭독할 수 있도록 장면으로 나누고, 장면마다 화면 효과까지 설계한 스토리보드를 만드세요. 편집실에서 지원하는 효과만 사용하세요.
 - 장면 하나 = 새로 만들 이미지(또는 동영상) 하나입니다. 목표 길이 ${p.brief.targetDuration}초 기준 4~10개 장면이 적당하며, 그림이 바뀌어야 할 곳에서만 장면을 나눕니다.
 - narration: 그 장면에서 실제 읽을 원문 문장을 글자 그대로(절 번호 제외). 장면 narration을 이어 붙이면 원문 전체가 되어야 합니다.
 - captions: narration을 자막 줄로 나눈 배열. 글자를 바꾸지 말고 의미 단위로 끊어 한 줄 ${capMax}자 안팍. 이어 붙이면 narration과 같아야 합니다.
 - durationSec: 자막을 초당 ${cps}자로 읽는 시간 + 앞뒤 여백 2~3초. 정서가 큰 장면은 여유 있게.
 - visual: 화면 구성(무엇이 어디에, 빛·시간대). 카메라가 다가갈 초점 대상의 위치를 밝혀 주세요.
 - mood: 이 장면의 정서 한 줄.
-- shots: 이 장면 안의 샷 목록. 각 샷 {durationSec, motion, strength, focus:{x,y}(0~1, 선택), source("image"|"video"), note(무엇을 보여 주는지)}. durationSec 합 = 장면 durationSec.
-- overlay / overlayStrength(0~1) / tone: 장면 분위기 효과와 색감.
-- transitionIn: {type, durationSec} 이 장면으로 들어오는 전환.
+- shots: 이 장면 안의 샷 목록. 각 샷 {durationSec, motion, strength, focus:{x,y}(0~1, 선택), source("image"|"video"), note(무엇을 보여 주는지)}. durationSec 합 = 장면 durationSec. motion은 편집실 지원 목록만.
+- overlay / overlayStrength(0~1) / tone: 장면 분위기 효과와 색감. overlay는 지원 목록만.
+- transitionIn: {type, durationSec} 이 장면으로 들어오는 전환. type은 cut, fade, fade_black 만.
 ${MOTION_PRINCIPLES}
 [출력 형식]
 { "schema":"creator.storyboard.v2", "scenes":[{"id":"S01","title":"장면 제목","narration":"원문 그대로","captions":["원문 줄1","원문 줄2"],"visual":"화면 구성","mood":"정서","durationSec":12,"kind":"image","shots":[{"durationSec":6,"motion":"zoom_in","strength":0.08,"note":"전체 풍경"},{"durationSec":6,"motion":"focus_in","strength":0.12,"focus":{"x":0.62,"y":0.45},"note":"주인공에게 다가감"}],"overlay":"light_rays","overlayStrength":0.4,"tone":"warm","transitionIn":{"type":"fade_black","durationSec":1.2}}] }`; }
