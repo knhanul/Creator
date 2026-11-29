@@ -1,25 +1,31 @@
-# 브랜드 변경 가이드 (GOMO → NUNI)
+# 브랜드 (고모 창작실 / 누니 창작실)
 
-현재 사용자에게 보이는 제품군은 **고모 미디어공방**, 제품 이름은 **고모 창작실**입니다. 향후 NUNI로 바꿀 예정이므로 NUNI 이름/로고를 초기 UI·설치 화면에 노출하지 않습니다.
+기본은 **누니 창작실**이고, 옵션 `gomo` 를 주면 **고모 창작실**로 실행·빌드합니다.
 
-## 수정할 곳
+## 구조
 
-1. `src/shared/brand.ts` — 브랜드 코드, 제품군·제품의 한글/영문 표시, 홍보 문구, 강조 색상.
-2. `src/renderer/styles/app.css` — 토큰 이외의 고정 CSS 색상/로고를 브랜드 변수로 차차 정리.
-3. `resources/brand-logo.svg` — 새 로고로 교체.
-4. `package.json` — 설치 프로그램의 `productName` 변경 (필요 시 Windows 설치 관리 정책 검토).
-5. `src/renderer/index.html` — 창 탭 제목(현재 브랜딩 직접 텍스트).
+- `src/shared/brand.ts` — `BRANDS` 표와 `BRAND_ID` / `BRAND`. 빌드 때 `__BRAND_ID__` 로 결정.
+- `scripts/brand.mjs` — 명령과 브랜드 옵션을 받아 `BRAND_ID` 환경변수를 주고 실행.
+- `resources/brands/{gomo,nuni}/` — 아이콘 (app.png, app.ico, app-icon.svg).
+- `src/renderer/assets/brand-logo-{gomo,nuni}.svg` — 상단 로고.
 
-## 바꾸면 안 되는 값
+## 식별자
 
-- `StudioProject.id` UUID
-- `schema=creator.project.v1`
-- `schema=creator.handoff.v1`
-- `userData`의 `creator-workspace` 저장 네임스페이스
-- 파일 간 연결 ID, 미디어 상대 경로
+| | 고모 창작실 | 누니 창작실 |
+|---|---|---|
+| appId | `com.gomoworkshop.creator` | `com.nunistudio.creator` |
+| 저장 폴더 | `creator-workspace` | `nuni-creator-workspace` |
+| 아이콘 | `resources/brands/gomo/` | `resources/brands/nuni/` |
 
-Windows `appId` 변경은 이미 설치된 EXE의 업데이트와 데이터 이전에 영향을 줄 수 있으므로 기존 값을 유지하거나 버전 간 마이그레이션을 준비하세요.
+고모는 기존 경로를 그대로 씁니다. 누니는 `app.setName` 으로 저장 폴더를 분리합니다.
 
-### 다음 리팩토링 목표
+작품 파일 형식(`project.json`, 패키지)은 두 브랜드가 같습니다.
 
-실제 제품 디자인이 확정되면 `src/renderer/styles/tokens.css`와 React `BrandProvider`를 만들어 색상/아이콘/문구를 중앙에서 관리하고, GOMO/NUNI 프로필을 별도 JSON으로 분리합니다.
+## 사용
+
+```bash
+npm run dev            # 누니
+npm run dev -- gomo    # 고모
+npm run build -- gomo
+npm run dist:win -- gomo
+```

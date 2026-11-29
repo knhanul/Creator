@@ -6,6 +6,22 @@
 
 > **현재 단계에 대한 안내:** UI·프로젝트 로컬 저장·AI JSON 스키마 검증·미디어 관리·편집안·내보내기 기능을 포함하는 **소스코드 MVP**입니다. Gemini 웹사이트 무인 자동화는 아직 연결하지 않았습니다. 파일을 제공하는 실행 환경에서 npm 패키지 설치/실제 Windows Electron 실행을 수행하지 못했으므로, 해당 부분은 사용자 PC에서 첫 빌드 확인이 필요합니다.
 
+
+## 브랜드 (고모 창작실 / 누니 창작실)
+
+기본은 **누니 창작실**(새 아이콘 `resources/brands/nuni`)이고, 옵션 `gomo` 를 주면 **고모 창작실**(기존 아이콘 `resources/brands/gomo`)로 실행·빌드합니다.
+
+```bash
+npm run dev            # 누니 창작실로 실행
+npm run dev -- gomo    # 고모 창작실로 실행
+npm test -- gomo       # 테스트 (브랜드 옵션은 빌드·실행에 적용)
+npm run dist:win       # 누니 창작실 설치 파일
+npm run dist:win -- gomo   # 고모 창작실 설치 파일
+```
+
+Windows 배치 파일도 같습니다: `START_WINDOWS.bat gomo`, `BUILD_WINDOWS.bat gomo`.
+고모 창작실은 예전과 같은 식별자(`com.gomoworkshop.creator`)와 저장 폴더(`creator-workspace`)를 쓰고, 누니 창작실은 따로 설치·저장됩니다(`com.nunistudio.creator`, `nuni-creator-workspace`).
+
 ## 1. Windows에서 처음 실행
 
 요구 사항: **Windows 10/11**, **Node.js 22.12 이상**(권장 Node.js 22 LTS), VS Code, 인터넷 연결(첫 npm 설치).

@@ -2,30 +2,31 @@
   "name": "gomo-creation-studio",
   "private": true,
   "version": "0.1.0",
-  "description": "\uace0\ubaa8 \ubbf8\ub514\uc5b4\uacf5\ubc29 \u2014 \uace0\ubaa8 \ucc3d\uc791\uc2e4 (AI \ucf58\ud150\uce20 \uae30\ud68d \ubc0f \ubbf8\ub514\uc5b4 \uc81c\uc791)",
+  "description": "고모 미디어공방 — 고모 창작실 (AI 콘텐츠 기획 및 미디어 제작)",
   "main": "./out/main/index.js",
   "author": "GOMO Media Workshop",
   "license": "MIT",
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "electron-vite build",
-    "preview": "electron-vite preview",
+    "dev": "node scripts/brand.mjs dev",
+    "build": "node scripts/brand.mjs build",
+    "preview": "node scripts/brand.mjs preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "check": "npm run typecheck && npm run test && npm run build",
-    "test": "node scripts/run-tests.mjs && node scripts/test-brief-autosave.mjs && node scripts/test-original-sources.mjs && node scripts/test-job-queue.mjs && node scripts/test-gemini-automation.mjs && node scripts/test-gemini-dom.mjs && node scripts/test-gemini-tool-mode.mjs && node scripts/test-gemini-stages.mjs && node scripts/test-gemini-source.mjs && node scripts/test-gemini-image.mjs && node scripts/test-gemini-media.mjs && node scripts/test-reference-image.mjs && node scripts/test-gemini-attach.mjs && node scripts/test-download-retry.mjs && node scripts/test-version-skew.mjs && node scripts/test-multi-host.mjs && node src/renderer/theme/theme.test.mjs",
+    "test": "node scripts/brand.mjs test",
     "test:sources": "node scripts/test-original-sources.mjs",
     "test:sources:live": "node scripts/test-sources-live.mjs",
     "test:image": "node scripts/test-gemini-image.mjs",
     "test:media": "node scripts/test-gemini-media.mjs",
     "test:reference": "node scripts/test-reference-image.mjs && node scripts/test-gemini-attach.mjs",
     "test:download": "node scripts/test-download-retry.mjs",
-    "dist:win": "npm run build && electron-builder --win nsis portable --x64",
-    "dist:dir": "npm run build && electron-builder --dir",
+    "dist:win": "node scripts/brand.mjs dist:win",
+    "dist:dir": "node scripts/brand.mjs dist:dir",
     "native:register": "node native-host/register.mjs register",
     "native:unregister": "node native-host/register.mjs unregister",
     "native:check": "node native-host/register.mjs check",
     "test:gemini": "node scripts/test-gemini-automation.mjs && node scripts/test-gemini-dom.mjs && node scripts/test-gemini-tool-mode.mjs && node scripts/test-gemini-stages.mjs && node scripts/test-gemini-source.mjs && node scripts/test-version-skew.mjs && node scripts/test-multi-host.mjs",
-    "check:extension": "node scripts/check-extension.mjs"
+    "check:extension": "node scripts/check-extension.mjs",
+    "test:raw": "node scripts/run-tests.mjs && node scripts/test-brief-autosave.mjs && node scripts/test-original-sources.mjs && node scripts/test-job-queue.mjs && node scripts/test-gemini-automation.mjs && node scripts/test-gemini-dom.mjs && node scripts/test-gemini-tool-mode.mjs && node scripts/test-gemini-stages.mjs && node scripts/test-gemini-source.mjs && node scripts/test-gemini-image.mjs && node scripts/test-gemini-media.mjs && node scripts/test-reference-image.mjs && node scripts/test-gemini-attach.mjs && node scripts/test-download-retry.mjs && node scripts/test-version-skew.mjs && node scripts/test-multi-host.mjs && node src/renderer/theme/theme.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
@@ -45,14 +46,15 @@
     "vite": "^8.3.8"
   },
   "build": {
-    "appId": "com.gomoworkshop.creator",
-    "productName": "\uace0\ubaa8 \ucc3d\uc791\uc2e4",
+    "appId": "com.nunistudio.creator",
+    "productName": "누니 창작실",
     "directories": {
       "output": "release"
     },
     "files": [
       "out/**/*",
-      "package.json"
+      "package.json",
+      "resources/brands/**/*"
     ],
     "asar": true,
     "win": {
@@ -60,19 +62,13 @@
         "nsis",
         "portable"
       ],
-      "icon": "resources/app.ico"
+      "icon": "resources/brands/nuni/app.ico"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true
-    },
-    "extraResources": [
-      {
-        "from": "resources/app.png",
-        "to": "app.png"
-      }
-    ]
+    }
   },
   "engines": {
     "node": ">=22.12.0"

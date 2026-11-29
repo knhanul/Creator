@@ -9,7 +9,9 @@ import {
   WandSparkles, X
 } from 'lucide-react';
 import {BRAND} from '../shared/brand';
-import brandLogo from './assets/brand-logo.svg?url';
+import brandLogoGomo from './assets/brand-logo-gomo.svg?url';
+import brandLogoNuni from './assets/brand-logo-nuni.svg?url';
+const brandLogo=BRAND.id==='gomo'?brandLogoGomo:brandLogoNuni;
 import {AUDIENCES,GENRES,NEW_DRAFT_BRIEF,STAGE_ORDER,UNTITLED,buildTimeline,clipsFromScenes,isEmptyDraft,mediaEpoch,readyForHandoff,stageComplete,withSceneEffects} from '../shared/workflow';
 import {TRANSITION_LABEL,TRANSITION_TYPES,describeShots,type TransitionType} from '../shared/effects';
 import {EffectsEditor,EffectsSummary} from './components/EffectsEditor';
@@ -135,6 +137,7 @@ function ProjectRow({p,onOpen,onArchive}:{p:ProjectSummary,onOpen:()=>void,onArc
   </article>;
 }
 function App(){
+  useEffect(()=>{document.title=BRAND.nameKo;},[]);
   const studio=useStudio();const {project,projects,loading,busy,flash,copy,mutate}=studio;
   const batch=useMediaBatch({reload:id=>studio.load(id),flash});
   /** 스토리보드·생성 프롬프트를 다시 만든 뒤에는 그 전에 요청한 미디어 작업 결과(오류·멈춤 안내 포함)를 보여 주지 않는다 */
@@ -378,7 +381,7 @@ function App(){
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="brand-area"><BrandIcon size={28}/><div><strong>{BRAND.productKo}</strong><small>{BRAND.productEn}</small></div></div>
+      <div className="brand-area"><BrandIcon size={28}/><div><strong>{BRAND.nameKo}</strong><small>{BRAND.nameEn}</small></div></div>
       <div className="sidebar-project">
         <button className="current-project" onClick={()=>void go('projects')} title="다른 작품 열기 (내 작품)"><FolderOpen size={15}/><div><small>현재 작품</small><strong>{project?(project.brief.title.trim()||UNTITLED):'열린 작품 없음'}</strong></div><ChevronDown size={14}/></button>
         <Button size="sm" onClick={()=>void newProject()} title="입력 창 없이 바로 새 작품을 만들고 작품 정보 화면을 엽니다"><Plus size={14}/> 새 작품</Button>
@@ -709,7 +712,7 @@ function App(){
             </Card>
             <JobQueueCard flash={flash}/>
             <Card><div className="setting-head"><div className="setting-icon"><FolderOpen size={21}/></div><div><h3>로컬 데이터</h3><p>프로젝트와 미디어는 컴퓨터에 저장됩니다.</p></div></div><div className="setting-line"><div><strong>데이터 폴더</strong><small className="path-text">{infoPath||'확인 중...'}</small></div></div><p className="setting-note">화면 표시용 브랜드를 변경해도 내부 프로젝트 스키마와 저장 경로는 유지합니다.</p></Card>
-            <Card><div className="setting-head"><div className="setting-icon"><Palette size={21}/></div><div><h3>브랜드 관리</h3><p>초기 GOMO 표시 → 향후 NUNI 변경을 위한 구조</p></div></div><div className="setting-line"><div><strong>제품군</strong><small>{BRAND.suiteKo}</small></div><Tag>{BRAND.companyMark}</Tag></div><div className="setting-line"><div><strong>제품</strong><small>{BRAND.productKo}</small></div></div><p className="setting-note">브랜드 표시 이름: src/shared/brand.ts · 테마: src/renderer/theme/ · 설치 표시 이름: package.json</p></Card>
+            <Card><div className="setting-head"><div className="setting-icon"><Palette size={21}/></div><div><h3>브랜드 관리</h3><p>현재 브랜드: {BRAND.nameKo} ({BRAND.mark})</p></div></div><div className="setting-line"><div><strong>제품군</strong><small>{BRAND.suiteKo}</small></div><Tag>{BRAND.mark}</Tag></div><div className="setting-line"><div><strong>제품</strong><small>{BRAND.nameKo}</small></div></div><p className="setting-note">브랜드 표시 이름: src/shared/brand.ts · 테마: src/renderer/theme/ · 설치 표시 이름: package.json</p></Card>
           </div>
         </>)}
         </>}
@@ -717,7 +720,7 @@ function App(){
       <footer className="statusbar">
         <div className={`status-save save-${project?saveState:'saved'}`}><span className="status-indicator"/>{project?`${SAVE_LABEL[saveState]} · ${formatTime(project.updatedAt)}`:'모든 작업은 이 컴퓨터에 저장돼요'}</div>
         {project&&<div className="status-mid"><span>작품 ID {project.id.slice(0,8)}</span><span>원문 v{project.brief.originalMeta?.version??'-'}</span><span title="완료한 제작 단계">{completed}/{TOTAL_STEPS} 단계</span></div>}
-        <div className="status-right">{activeJob&&<button className="status-job" onClick={()=>openStage(activeJob.st,false)} title="AI 작업 창 열기"><Sparkles size={12}/> Gemini {STAGE_META[activeJob.st].name} · {activeJob.v!.label}</button>}<span>{BRAND.productKo} v{appVersion}</span></div>
+        <div className="status-right">{activeJob&&<button className="status-job" onClick={()=>openStage(activeJob.st,false)} title="AI 작업 창 열기"><Sparkles size={12}/> Gemini {STAGE_META[activeJob.st].name} · {activeJob.v!.label}</button>}<span>{BRAND.nameKo} v{appVersion}</span></div>
       </footer>
     </div>
     {studio.toast&&<div className={`toast toast-${studio.toast.type}`} role="status"><Info size={17}/><span>{studio.toast.text}</span><button className="icon-btn" onClick={()=>studio.setToast(null)}><X size={16}/></button></div>}

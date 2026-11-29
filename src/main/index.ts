@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { mkdir, readFile } from 'node:fs/promises';
 import { INTERNAL, BRAND } from '../shared/brand';
+declare const __APP_VERSION__: string | undefined;
+/** 화면에 보이는 버전: package.json 의 버전 (브랜드 이름을 바꿔도 같게) */
+const appVersion=()=>typeof __APP_VERSION__==='string'?__APP_VERSION__:app.getVersion();
 import { archiveProject, cleanupEmptyDrafts, createProject, discardDraftIfEmpty, exportFolder, importAssets, importProject, listProjects, projectDir, readProject, resolveAssetPath, revealAsset, saveGeneratedImageAsset, saveGeneratedMediaAsset, saveProject } from './storage';
 import { geminiAdapter } from './gemini/adapter';
 import { pipeClient } from './gemini/pipe-client';
@@ -22,7 +25,7 @@ const sourceService = createDefaultSourceService({
   }
 });
 function registerHandlers(){
-  ipcMain.handle('app:info',async()=>({version:app.getVersion(),dataRoot:app.getPath('userData'),platform:process.platform}));
+  ipcMain.handle('app:info',async()=>({version:appVersion(),dataRoot:app.getPath('userData'),platform:process.platform}));
   ipcMain.handle('app:open-folder',async(_event,id:string)=>({success:!await shell.openPath(projectDir(id))}));
   ipcMain.handle('projects:list',async(_event,archived?:boolean)=>listProjects(!!archived));
   ipcMain.handle('projects:create',async(_event,brief)=>createProject(brief));
@@ -130,9 +133,9 @@ function setupGeminiAutomation(){
 }
 let jobQueue: InstanceType<typeof GeminiJobQueue>;
 async function createWindow(){
-  win=new BrowserWindow({width:1500,height:960,minWidth:1280,minHeight:720,show:false,title:BRAND.productKo,
+  win=new BrowserWindow({width:1500,height:960,minWidth:1280,minHeight:720,show:false,title:BRAND.nameKo,
     backgroundColor: '#F8FAFC', // Default light-blue; renderer applies stored theme before paint
-    autoHideMenuBar:true,icon:app.isPackaged?join(process.resourcesPath,'app.png'):join(app.getAppPath(),'resources/app.png'),
+    autoHideMenuBar:true,icon:join(__dirname,`../../${BRAND.iconDir}/app.png`),
     webPreferences:{preload:join(__dirname,'../preload/index.js'),sandbox:false,nodeIntegration:false,contextIsolation:true,webSecurity:true}});
   win.once('ready-to-show',()=>win?.show());
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
@@ -140,8 +143,9 @@ async function createWindow(){
   if(process.env.ELECTRON_RENDERER_URL){await win.loadURL(process.env.ELECTRON_RENDERER_URL);}else{await win.loadFile(join(__dirname,'../renderer/index.html'));}
 }
 app.whenReady().then(async()=>{
-  // Fixed data namespace survives future visible rebranding.
-  app.setPath('userData',join(app.getPath('appData'),INTERNAL.storageNamespace));
+  // 누니 창작실은 고모와 다른 저장 폴더를 쓴다. 고모는 기존 경로(creator-workspace)를 유지.
+  if(BRAND.id!=='gomo')app.setName(BRAND.appName);
+  app.setPath('userData',join(app.getPath('appData'),BRAND.storageNamespace));
   await mkdir(app.getPath('userData'),{recursive:true});
   jobQueue = new GeminiJobQueue(join(app.getPath('userData'), 'gemini-jobs.json'));
   await jobQueue.load();
