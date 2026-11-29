@@ -19,6 +19,7 @@ import {
   makeMusicGenerationPrompt,
   makeVideoGenerationPrompt
 } from '../../shared/gemini-analysis';
+import { planMediaBatch } from '../../shared/media-batch';
 import { findSceneReferenceImage } from '../../shared/reference-image';
 import { makeSourceLookupPrompt, normalizeSourceQuery, type SourceLookupQuery } from '../../shared/gemini-source';
 
@@ -322,23 +323,28 @@ export function createAnalysisService(deps: AnalysisServiceDeps) {
           message: `이미 진행 중인 ${cleanSceneId} 장면 동영상 생성 작업이 있어 새로 보내지 않았습니다.`
         };
       }
+      if (planMediaBatch(project).some(step => step.kind === 'image' || step.kind === 'reference')) {
+        return { ok: false, message: '이미지를 모두 만든 뒤에 동영상을 만들 수 있어요.' };
+      }
 
       let referenceImage: ReferenceImagePayload | undefined;
-      if (options?.useReferenceImage) {
+      if (options?.useReferenceImage !== false) {
         const refAsset = findSceneReferenceImage(project, cleanSceneId);
-        if (!refAsset) {
+        if (!refAsset && options?.useReferenceImage) {
           return { ok: false, message: '기준 이미지가 없습니다. 먼저 「기준 이미지 먼저 만들기」로 이미지를 만들거나 가져와 주세요.' };
         }
-        if (!deps.readAssetBuffer || !deps.encodeReferenceImage) {
+        if (refAsset && (!deps.readAssetBuffer || !deps.encodeReferenceImage)) {
           return { ok: false, message: '기준 이미지를 읽어 첨부할 준비가 되어 있지 않습니다.' };
         }
-        try {
-          const buffer = await deps.readAssetBuffer(projectId, refAsset.relativePath);
-          referenceImage = await deps.encodeReferenceImage({ buffer, mimeType: undefined, name: refAsset.name });
-        } catch (e) {
-          return { ok: false, message: '기준 이미지를 준비하지 못했습니다: ' + (e instanceof Error ? e.message : String(e)) };
+        if (refAsset && deps.readAssetBuffer && deps.encodeReferenceImage) {
+          try {
+            const buffer = await deps.readAssetBuffer(projectId, refAsset.relativePath);
+            referenceImage = await deps.encodeReferenceImage({ buffer, mimeType: undefined, name: refAsset.name });
+          } catch (e) {
+            return { ok: false, message: '기준 이미지를 준비하지 못했습니다: ' + (e instanceof Error ? e.message : String(e)) };
+          }
         }
-        if (scene.referenceImageAssetId !== refAsset.id) {
+        if (refAsset && scene.referenceImageAssetId !== refAsset.id) {
           try {
             project = await deps.saveProject({
               ...project,

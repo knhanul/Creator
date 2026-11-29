@@ -72,12 +72,16 @@ test('효과 다시 채우기(자막 줄 유지)',()=>{const r=withSceneEffects(
 test('스토리보드 프롬프트에 효과 설계 요청',()=>{const t=makeAIPrompt(p1,'storyboard');assert.ok(t.includes('creator.storyboard.v2')&&t.includes('focus_in')&&t.includes('captions'));});
 
 // ── 미디어 한 번에 만들기: 이미지(기준 이미지 포함) 먼저 → 동영상 맨 뒤 → 배경음악 ──
-const {planMediaBatch,describeBatch}=loadTS(join(root,'src/shared/media-batch.ts'));
+const {planMediaBatch,orderScenesByMediaBatch,describeBatch}=loadTS(join(root,'src/shared/media-batch.ts'));
 const mb=applyAIResponse(pv2,'prompt',JSON.stringify({schema:'creator.prompts.v1',items:pv2.scenes.map(s=>({sceneId:s.id,imagePrompt:'img '+s.id,videoPrompt:s.kind==='video'?'vid '+s.id:'',negativePrompt:''})),bgmPrompt:'soft piano'}));
 test('계획: 장면 순서와 상관없이 이미지·기준 이미지 먼저, 동영상은 맨 뒤, 배경음악 마지막',()=>{
   const plan=planMediaBatch(mb);
   assert.deepEqual(plan.map(x=>`${x.kind}:${x.sceneId||''}`),['image:S01','reference:S02','image:S03','video:S02','music:']);
   assert.equal(describeBatch(plan),'이미지 2 · 기준 이미지 1 → 동영상 1 → 배경음악');
+});
+test('미디어 보관함: 장면이 계획에 처음 등장한 순서로 정렬하고 계획 밖 장면은 뒤에 둠',()=>{
+  const plan=[{kind:'reference',sceneId:'S02',label:'S02 기준 이미지'},{kind:'image',sceneId:'S03',label:'S03 이미지'},{kind:'video',sceneId:'S02',label:'S02 동영상'}];
+  assert.deepEqual(orderScenesByMediaBatch(mb,plan).map(s=>s.id),['S02','S03','S01']);
 });
 test('계획: 이미 만든 것은 건너뜀(이어서 만들기)',()=>{
   const q=structuredClone(mb);

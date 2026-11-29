@@ -154,6 +154,29 @@ function makeEnv(tag) {
   return { dir, projects, p1, adapter, readProject, saveProject, saveGeneratedMediaAsset, readAssetBuffer, encodeReferenceImage };
 }
 
+async function addImageAsset(env, sceneId, assetId = `image-${sceneId}`) {
+  const project = await env.readProject(env.p1.id);
+  const scene = project.scenes.find(s => s.id === sceneId);
+  assert.ok(scene, `scene ${sceneId} exists`);
+  const relativePath = `assets/image/${sceneId}_image.png`;
+  const fullPath = join(env.dir, env.p1.id, relativePath);
+  mkdirSync(dirname(fullPath), { recursive: true });
+  writeFileSync(fullPath, TINY_PNG);
+  const asset = {
+    id: assetId,
+    kind: 'image',
+    name: `${sceneId}_image.png`,
+    relativePath,
+    bytes: TINY_PNG.byteLength,
+    importedAt: new Date().toISOString()
+  };
+  project.assets.push(asset);
+  scene.assetId = asset.id;
+  if (scene.kind === 'video') scene.referenceImageAssetId = asset.id;
+  await env.saveProject(project);
+  return asset;
+}
+
 await test('1. 동영상·배경음악 프롬프트 생성 및 기존 ai.prompt.raw bgmPrompt 폴백 조회', () => {
   const { p1 } = makeEnv('t1');
   const vp = makeVideoGenerationPrompt(p1, 'S01');
@@ -219,13 +242,21 @@ await test('2. 장면 동영상 생성(video): 다운로드 경로 수신 → as
     adapter: env.adapter,
     readProject: env.readProject,
     saveProject: env.saveProject,
-    saveGeneratedMediaAsset: env.saveGeneratedMediaAsset
+    saveGeneratedMediaAsset: env.saveGeneratedMediaAsset,
+    readAssetBuffer: env.readAssetBuffer,
+    encodeReferenceImage: env.encodeReferenceImage
   });
 
+  const blocked = await service.startVideo(env.p1.id, 'S01');
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.message, /이미지를 모두 만든 뒤에 동영상을 만들 수 있어요/);
+  await addImageAsset(env, 'S01');
+  await addImageAsset(env, 'S02');
   const started = await service.startVideo(env.p1.id, 'S01');
   assert.equal(started.ok, true);
   assert.equal(started.job.kind, 'video');
   assert.equal(started.job.sceneId, 'S01');
+  assert.equal(started.job.referenceImage.name, 'S01_image.png', '기준 이미지는 옵션 없이도 자동 첨부');
   await service.kick();
 
   // 중복 시작 차단 확인
@@ -270,12 +301,13 @@ await test('2. 장면 동영상 생성(video): 다운로드 경로 수신 → as
   assert.equal(applied, 'applied');
 
   const proj = await env.readProject(env.p1.id);
-  assert.equal(proj.assets.length, 1);
-  assert.equal(proj.assets[0].kind, 'video');
-  assert.ok(proj.assets[0].relativePath.startsWith('assets/video/'));
-  assert.match(proj.assets[0].relativePath, /^assets\/video\/S01_video\.(mp4|webm|mov)$/);
-  assert.equal(proj.scenes[0].assetId, proj.assets[0].id);
-  assert.ok(existsSync(join(env.dir, env.p1.id, proj.assets[0].relativePath)));
+  const videoAsset = proj.assets.find(a => a.kind === 'video');
+  assert.ok(videoAsset);
+  assert.equal(proj.assets.filter(a => a.kind === 'image').length, 2);
+  assert.ok(videoAsset.relativePath.startsWith('assets/video/'));
+  assert.match(videoAsset.relativePath, /^assets\/video\/S01_video\.(mp4|webm|mov)$/);
+  assert.equal(proj.scenes[0].assetId, videoAsset.id);
+  assert.ok(existsSync(join(env.dir, env.p1.id, videoAsset.relativePath)));
 });
 
 await test('3. 작품 배경음악 생성(music): assets/audio/ 저장, 장면에 연결하지 않고 BGM 선택 목록에 추가', async () => {
@@ -417,14 +449,7 @@ await test('5. Extension DOM watchVideo & watchMusic: 다운로드 버튼 클릭
 
 await test('6. 기준 이미지로 동영상 시작: 프롬프트 지시 + job.referenceImage 첨부, 텍스트만은 첨부 없음', async () => {
   const env = makeEnv('t6');
-  const imgPath = join(env.dir, env.p1.id, 'assets/image/S01_image.png');
-  mkdirSync(dirname(imgPath), { recursive: true });
-  writeFileSync(imgPath, TINY_PNG);
-  const p = await env.readProject(env.p1.id);
-  const asset = { id: 'ref-img-1', kind: 'image', name: 'S01_image.png', relativePath: 'assets/image/S01_image.png', bytes: TINY_PNG.byteLength, importedAt: new Date().toISOString() };
-  p.assets.push(asset);
-  p.scenes[0].assetId = asset.id;
-  await env.saveProject(p);
+  await addImageAsset(env, 'S01', 'ref-img-1');
 
   const queue = new GeminiJobQueue(join(env.dir, 'jobs.json'));
   await queue.load();
@@ -438,20 +463,24 @@ await test('6. 기준 이미지로 동영상 시작: 프롬프트 지시 + job.r
     encodeReferenceImage: env.encodeReferenceImage
   });
 
-  const missing = await service.startVideo(env.p1.id, 'S01', { useReferenceImage: true });
-  // 방금 저장한 이미지가 있으므로 성공해야 함
-  assert.equal(missing.ok, true, missing.message);
-  assert.ok(missing.job.prompt.includes('Animate the attached reference image'));
-  assert.ok(missing.job.referenceImage, '기준 이미지가 job에 실려야 함');
-  assert.equal(missing.job.referenceImage.name, 'S01_image.png');
-  assert.ok(missing.job.referenceImage.dataUrl.startsWith('data:image/png;base64,'));
+  const blocked = await service.startVideo(env.p1.id, 'S01', { useReferenceImage: true });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.message, /이미지를 모두 만든 뒤에 동영상을 만들 수 있어요/);
+
+  await addImageAsset(env, 'S02');
+  const started = await service.startVideo(env.p1.id, 'S01', { useReferenceImage: true });
+  assert.equal(started.ok, true, started.message);
+  assert.ok(started.job.prompt.includes('Animate the attached reference image'));
+  assert.ok(started.job.referenceImage, '기준 이미지가 job에 실려야 함');
+  assert.equal(started.job.referenceImage.name, 'S01_image.png');
+  assert.ok(started.job.referenceImage.dataUrl.startsWith('data:image/png;base64,'));
   await service.kick();
   assert.equal(env.adapter.submitted.length, 1);
   assert.ok(env.adapter.submitted[0].referenceImage);
   assert.ok(env.adapter.submitted[0].prompt.includes('Keep the exact characters, art style, composition, and colors'));
 
   // 진행 중 작업이 끝난 뒤 텍스트만으로 다시 생성
-  const job = queue.get(missing.job.jobId);
+  const job = queue.get(started.job.jobId);
   await queue.setOutcome(job.jobId, job.requestId, { state: 'completed', phase: 'done', outcome: 'applied' });
 
   const textOnly = await service.startVideo(env.p1.id, 'S01', { useReferenceImage: false });
@@ -463,11 +492,12 @@ await test('6. 기준 이미지로 동영상 시작: 프롬프트 지시 + job.r
 
 await test('7. 동영상이 저장되어도 기준 이미지 자산과 referenceImageAssetId는 유지', async () => {
   const env = makeEnv('t7');
-  const imgPath = join(env.dir, env.p1.id, 'assets/image/S01_image.png');
-  mkdirSync(dirname(imgPath), { recursive: true });
-  writeFileSync(imgPath, TINY_PNG);
+  await addImageAsset(env, 'S02');
   const p = await env.readProject(env.p1.id);
   const asset = { id: 'ref-keep', kind: 'image', name: 'S01_image.png', relativePath: 'assets/image/S01_image.png', bytes: TINY_PNG.byteLength, importedAt: new Date().toISOString() };
+  const imgPath = join(env.dir, env.p1.id, asset.relativePath);
+  mkdirSync(dirname(imgPath), { recursive: true });
+  writeFileSync(imgPath, TINY_PNG);
   p.assets.push(asset);
   p.scenes[0].assetId = asset.id;
   p.scenes[0].referenceImageAssetId = asset.id;
@@ -480,7 +510,9 @@ await test('7. 동영상이 저장되어도 기준 이미지 자산과 reference
     adapter: env.adapter,
     readProject: env.readProject,
     saveProject: env.saveProject,
-    saveGeneratedMediaAsset: env.saveGeneratedMediaAsset
+    saveGeneratedMediaAsset: env.saveGeneratedMediaAsset,
+    readAssetBuffer: env.readAssetBuffer,
+    encodeReferenceImage: env.encodeReferenceImage
   });
   const started = await service.startVideo(env.p1.id, 'S01');
   await service.kick();

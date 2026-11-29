@@ -40,6 +40,21 @@ export function planMediaBatch(p: StudioProject, opts: { music?: boolean } = {})
   return steps;
 }
 
+/** 장면 카드를 각 장면이 처음 나타나는 미디어 생성 순서대로 정렬한다. */
+export function orderScenesByMediaBatch(
+  p: StudioProject,
+  plan: MediaBatchStep[] = planMediaBatch(p)
+): StudioProject['scenes'] {
+  const firstPosition = new Map<string, number>();
+  plan.forEach((step, index) => {
+    if (step.sceneId && !firstPosition.has(step.sceneId)) firstPosition.set(step.sceneId, index);
+  });
+  return p.scenes
+    .map((scene, index) => ({ scene, index, position: firstPosition.get(scene.id) ?? Number.POSITIVE_INFINITY }))
+    .sort((a, b) => a.position - b.position || a.index - b.index)
+    .map(({ scene }) => scene);
+}
+
 /** 계획 요약 (예: 「이미지 4 · 기준 이미지 2 → 동영상 2 → 배경음악」) */
 export function describeBatch(steps: MediaBatchStep[]): string {
   const n = (k: MediaBatchKind) => steps.filter(s => s.kind === k).length;
