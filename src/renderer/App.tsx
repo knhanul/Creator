@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {useTheme} from './theme/useTheme';
 import {THEME_META, THEMES, type ThemeId} from './theme/themes';
@@ -728,3 +729,6 @@ function App(){
 }
 function ArchivedList({onRestore}:{onRestore:(id:string)=>void}){const [all,setAll]=useState<Awaited<ReturnType<typeof window.studio.projects.list>>>([]);useEffect(()=>{void window.studio.projects.list(true).then(p=>setAll(p.filter(x=>x.archived)));},[]);return <div className="project-list">{all.length?all.map(p=><article className="project-row" key={p.id}><div className="row-icon"><Archive size={18}/></div><div className="row-primary"><h3>{p.title}</h3><p>{formatDate(p.updatedAt)} · 보관됨</p></div><Button size="sm" kind="secondary" onClick={()=>onRestore(p.id)}><RotateCcw size={14}/> 복원</Button></article>):<p className="muted-text">보관한 작품이 없어요.</p>}</div>;}
 export default App;
+=======
+$(cat /tmp/App.tsx)
+>>>>>>> 0656f3e4862ed3f634a802ffe0eecfd4c4a601c0
