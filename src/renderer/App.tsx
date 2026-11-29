@@ -20,7 +20,7 @@ import {findSceneReferenceImage,linkSceneMediaAsset} from '../shared/reference-i
 import type {AIStage,AssetKind,Brief,Genre,MediaAsset,ProjectSummary,RecentDownloadCandidate,Scene,Stage,StudioProject,EditClip,GeminiJobRecord,VideoStartOptions} from '../shared/types';
 import {useStudio} from './hooks/useStudio';
 import {useMediaBatch} from './hooks/useMediaBatch';
-import {BATCH_KIND_LABEL,WORKFLOW_PHASE_LABEL,describeBatch,inspectImagePass,orderScenesByMediaBatch,planMediaBatch,resolveMediaWorkflowPhase} from '../shared/media-batch';
+import {BATCH_KIND_LABEL,buildFixedMediaDisplayOrder,getFixedScenesForDisplay,inspectImagePass,planMediaBatch,summarizeMediaCounts} from '../shared/media-batch';
 import {collectProjectSceneImages,planReferenceSheets} from '../shared/reference-sheets';
 import {AIDock,type AINavTarget} from './components/AIDialog';
 import {type ApprovedOriginalPayload} from './components/OriginalSourcePanel';
@@ -150,9 +150,10 @@ function App(){
   const [stageJobs,setStageJobs]=useState<Record<AIStage,GeminiJobRecord|null>>(EMPTY_STAGE_JOBS);
   const [imageJobs,setImageJobs]=useState<Record<string,GeminiJobRecord>>({});
   const [videoJobs,setVideoJobs]=useState<Record<string,GeminiJobRecord>>({});
+  const [videoFallbackJob,setVideoFallbackJob]=useState<GeminiJobRecord|null>(null);
   const [musicJob,setMusicJob]=useState<GeminiJobRecord|null>(null);
   const [probe,setProbe]=useState('');
-  const projectRef=useRef(project);projectRef.current=project;const handledJobs=useRef(new Set<string>());
+  const projectRef=useRef(project);projectRef.current=project;const handledJobs=useRef(new Set<string>());const notifiedDownloadJobs=useRef(new Set<string>());const notifiedVideoFallbackJobs=useRef(new Set<string>());
   const [search,setSearch]=useState('');
   const [editingSceneId,setEditingSceneId]=useState<string|null>(null);const [manualPromptFor,setManualPromptFor]=useState<string|null>(null);const [newScene,setNewScene]=useState<Scene|null>(null);
   const [activeAsset,setActiveAsset]=useState<string|null>(null);const [showArchived,setShowArchived]=useState(false);
@@ -162,6 +163,7 @@ function App(){
   const [sheetMode,setSheetMode]=useState<'auto'|'split'|'selected'|'quality'>('auto');
   const [priorityScenes,setPriorityScenes]=useState<string[]>([]);
   const [prepSceneId,setPrepSceneId]=useState<string>('');
+  const [showAdvancedVideoPrep,setShowAdvancedVideoPrep]=useState(false);
   const [infoPath,setInfoPath]=useState('');const [appVersion,setAppVersion]=useState('0.1.0');
   const [briefPanel,setBriefPanel]=useState(()=>readPanel(PANEL_KEYS.brief,true));
   const [stepPanel,setStepPanel]=useState(()=>readPanel(PANEL_KEYS.steps,false));
@@ -170,11 +172,17 @@ function App(){
   const saveState:SaveState=busy?'saving':briefPending?'pending':'saved';
   useEffect(()=>{void window.studio.app.info().then(i=>{setInfoPath(i.dataRoot);if(i.version)setAppVersion(i.version);}).catch(()=>{});},[]);
   useEffect(()=>{if(project&&!activeAsset&&project.assets.length)setActiveAsset(project.assets[0].id);},[project?.id]);
+  useEffect(()=>{setVideoFallbackJob(null);},[project?.id]);
   const toggleBriefPanel=()=>setBriefPanel(v=>{try{localStorage.setItem(PANEL_KEYS.brief,v?'closed':'open');}catch{/* ignore */}return !v;});
   const toggleStepPanel=()=>{setAiStage(null);setStepPanel(v=>{try{localStorage.setItem(PANEL_KEYS.steps,v?'closed':'open');}catch{/* ignore */}return !v;});};
   // Gemini AI 단계(기획 분석·스토리보드·생성 프롬프트·최종 편집 구성) 및 장면별 이미지·동영상·배경음악 생성 작업 상태 구독
   useEffect(()=>{
     const id=project?.id;let alive=true;setStageJobs(EMPTY_STAGE_JOBS);setImageJobs({});setVideoJobs({});setMusicJob(null);
+    const showVideoFallback=(job:GeminiJobRecord)=>{
+      if(job.kind!=='video'||job.state!=='needs_confirmation'||job.errorCode!=='NO_VIDEO_GENERATED'||notifiedVideoFallbackJobs.current.has(job.jobId))return;
+      notifiedVideoFallbackJobs.current.add(job.jobId);
+      setVideoFallbackJob(job);
+    };
     if(id){
       for(const st of AI_STAGES)void window.studio.gemini.analysis.latest(id,st).then(j=>{if(alive)setStageJobs(o=>({...o,[st]:j}));}).catch(()=>{});
       const indexByScene=(list:GeminiJobRecord[])=>{
@@ -187,7 +195,12 @@ function App(){
         return byScene;
       };
       void window.studio.gemini.image?.listForProject(id).then(list=>{if(alive&&Array.isArray(list))setImageJobs(indexByScene(list));}).catch(()=>{});
-      void window.studio.gemini.video?.listForProject(id).then(list=>{if(alive&&Array.isArray(list))setVideoJobs(indexByScene(list));}).catch(()=>{});
+      void window.studio.gemini.video?.listForProject(id).then(list=>{
+        if(!alive||!Array.isArray(list))return;
+        const byScene=indexByScene(list);setVideoJobs(byScene);
+        const failed=Object.values(byScene).filter(j=>j.errorCode==='NO_VIDEO_GENERATED'&&j.state==='needs_confirmation').sort((a,b)=>b.createdAt.localeCompare(a.createdAt))[0];
+        if(failed)showVideoFallback(failed);
+      }).catch(()=>{});
       void window.studio.gemini.music?.latest(id).then(j=>{if(alive)setMusicJob(j);}).catch(()=>{});
     }
     const off=window.studio.gemini.onJobUpdate(j=>{
@@ -197,6 +210,12 @@ function App(){
           if(j.kind==='image'&&j.sceneId){const sid=j.sceneId;setImageJobs(o=>{const old=o[sid];return !old||old.jobId===j.jobId||j.createdAt>=old.createdAt?{...o,[sid]:j}:o;});}
           if(j.kind==='video'&&j.sceneId){const sid=j.sceneId;setVideoJobs(o=>{const old=o[sid];return !old||old.jobId===j.jobId||j.createdAt>=old.createdAt?{...o,[sid]:j}:o;});}
           if(j.kind==='music'){setMusicJob(old=>!old||old.jobId===j.jobId||j.createdAt>=old.createdAt?j:old);}
+          if(j.kind==='video')showVideoFallback(j);
+          if(j.state==='needs_confirmation'&&j.errorCode==='READY_FOR_USER_DOWNLOAD'&&!notifiedDownloadJobs.current.has(j.jobId)){
+            notifiedDownloadJobs.current.add(j.jobId);
+            const mediaName=j.kind==='video'?'동영상':j.kind==='music'?'배경음악':'이미지';
+            flash(`✨ ${j.sceneId?`${j.sceneId} `:''}${mediaName} 생성 완료! Gemini 화면에서 다운로드 버튼을 누르면 자동 연결됩니다.`,'info');
+          }
         }
         if(j.outcome!=='applied'||handledJobs.current.has(j.jobId))return;
         handledJobs.current.add(j.jobId);
@@ -466,6 +485,10 @@ function App(){
     </StepLayout>;
   };
   const pageLayout=(icon:ReactNode,title:string,actions:ReactNode,body:ReactNode)=><div className="step-layout"><DocHeader icon={icon} title={title} actions={actions}/><div className="workspace"><div className="workspace-main page-scroll">{body}</div></div></div>;
+  const videoFallbackImages=videoFallbackJob?[...new Set([
+    ...(videoFallbackJob.referenceImage?[videoFallbackJob.referenceImage.name]:[]),
+    ...(videoFallbackJob.attachments||[]).map(a=>a.name)
+  ])]:[];
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -541,65 +564,68 @@ function App(){
           body:<div className="step-body">
             {(()=>{
                 const plan=planMediaBatch(project);
-                const imgPass=inspectImagePass(project);
-                const wfPhase=batch.state.projectId===project.id&&batch.state.status!=='idle'?batch.state.phase:resolveMediaWorkflowPhase(project);
+                const fixedOrder=buildFixedMediaDisplayOrder(project);
+                const counts=summarizeMediaCounts(project);
                 const b=batch.state.projectId===project.id?batch.state:null;
                 const active=!!b&&(b.status==='running'||b.status==='stopping');
                 const paused=b?.status==='paused'||b?.status==='needs_user'||b?.status==='failed';
                 const pct=b&&b.total?Math.round(b.done/b.total*100):0;
-                const phaseSteps:Array<{key:import('../shared/types').MediaWorkflowPhase;label:string}>=[
-                  {key:'IMAGE_PASS',label:'① 이미지 제작'},
-                  {key:'IMAGE_REVIEW',label:'② 이미지 수집·검수'},
-                  {key:'VIDEO_PREP',label:'③ 영상 대화 준비'},
-                  {key:'VIDEO_PASS',label:'④ 동영상 제작'},
-                  {key:'MUSIC_PASS',label:'⑤ 배경음악'}
-                ];
-                const curIdx=wfPhase==='DONE'?5:phaseSteps.findIndex(x=>x.key===wfPhase);
-                const hasVideoSteps=plan.some(st=>st.kind==='video');
-                const hasImageSteps=plan.some(st=>st.kind==='image'||st.kind==='reference');
+                const summaryChips=[
+                  counts.imageTotal>0?`이미지 ${counts.imageDone}/${counts.imageTotal} 완료`:'',
+                  counts.referenceTotal>0?`기준 이미지 ${counts.referenceDone}/${counts.referenceTotal} 완료`:'',
+                  counts.videoTotal>0?`동영상 ${counts.videoDone}/${counts.videoTotal} 완료`:'',
+                  counts.musicTotal>0?`배경음악 ${counts.musicDone}/${counts.musicTotal} 완료`:''
+                ].filter(Boolean);
+                const nextStep=plan[0];
                 return <Card className={`media-batch ${active?'is-running':''} ${paused?'is-paused':''}`}>
-                  <ol className="media-workflow-bar" aria-label="미디어 제작 5단계 진행 현황">
-                    {phaseSteps.map((ps,idx)=>{
-                      const st=wfPhase==='DONE'||idx<curIdx?'done':idx===curIdx?'current':'pending';
-                      return <li key={ps.key} className={`wf-step is-${st}`}><span>{ps.label}</span></li>;
-                    })}
-                  </ol>
                   <div className="media-batch-head">
                     <div>
-                      <strong>
-                        {active?`${WORKFLOW_PHASE_LABEL[wfPhase]} 진행 중 · ${b!.done}/${b!.total}`
-                          :b?.status==='needs_user'?`${WORKFLOW_PHASE_LABEL[wfPhase]} · 사용자 확인 필요`
-                          :b?.status==='paused'?'미디어 만들기를 잠시 멈췄어요'
-                          :wfPhase==='DONE'&&!plan.length?'모든 미디어를 완성했어요'
-                          :imgPass.ready&&hasVideoSteps?`이미지 검수 완료 (${imgPass.summaryText}) → 동영상 제작 가능`
-                          :`미디어 한 번에 만들기 (${imgPass.summaryText})`}
-                      </strong>
+                      <div className="media-batch-title-row">
+                        <strong>
+                          {active?`미디어 제작 중 · ${b!.done}/${b!.total}`
+                            :b?.status==='needs_user'?'확인 후 이어서 만들 수 있어요'
+                            :b?.status==='paused'?'미디어 만들기를 멈췄어요'
+                            :!plan.length&&fixedOrder.length>0?'모든 미디어를 완성했어요'
+                            :'미디어 한 번에 만들기'}
+                        </strong>
+                        <span className="media-flow-hint">진행 순서: 이미지/기준 이미지 → 동영상 → 배경음악</span>
+                      </div>
+                      <div className="media-summary-badges">
+                        {summaryChips.map((chip,idx)=><Tag key={idx} tone={!plan.length?'success':'accent'}>{chip}</Tag>)}
+                      </div>
                       <p>
-                        {active&&b!.current?`${b!.current.label} 만드는 중${b!.current.kind==='video'?' — 공통 스타일 참조와 장면 기준 이미지를 첨부해 새 동영상 채팅에서 만들어요':''}${b!.status==='stopping'?' · 현재 작업 완료 후 멈춰요':''}`
+                        {active&&b?.message?b.message
+                          :active&&b!.current?`지금 만드는 중: ${b!.current.label}${b!.status==='stopping'?' (현재 작업 완료 후 멈춤)':''}`
                           :paused&&b?.message?b.message
-                          :plan.length?`${describeBatch(plan)} 순서로 진행합니다. 모든 장면의 이미지와 영상 기준 이미지를 시나리오 순서대로 먼저 완성·검수한 뒤, 새 Gemini 동영상 대화로 전환해 영상을 일괄 제작합니다.`
-                          :b?.message||`${imgPass.summaryText}. 모든 장면 미디어가 연결되었습니다.`}
+                          :nextStep?`다음 작업: ${nextStep.label} (완료된 항목은 건너뛰고 남은 항목만 순서대로 진행합니다)`
+                          :b?.message||'모든 항목이 장면에 연결되었습니다.'}
                       </p>
                     </div>
                     <div className="action-group">
                       {active?<Button kind="outline" size="sm" disabled={b!.status==='stopping'} onClick={batch.stop}>멈추기</Button>
-                        :plan.length?<>
-                          {hasImageSteps&&hasVideoSteps&&<Button size="sm" kind="outline" onClick={()=>void batch.start(project.id,{onlyPhase:'image',videoOptions:{sheetMode,prioritySceneIds:priorityScenes}})} title="이미지 패스만 먼저 실행하고 검수 단계에서 멈춥니다"><ImageIcon size={14}/> 이미지 패스만 먼저</Button>}
-                          {!hasImageSteps&&hasVideoSteps&&<Button size="sm" onClick={()=>void batch.start(project.id,{videoOptions:{sheetMode,prioritySceneIds:priorityScenes}})}><Film size={15}/> 동영상 제작 시작</Button>}
-                          {(hasImageSteps||!hasVideoSteps)&&<Button size="sm" onClick={()=>void batch.start(project.id,{videoOptions:{sheetMode,prioritySceneIds:priorityScenes}})}><Sparkles size={15}/> {paused?'이어서 만들기':'미디어 한 번에 만들기'}</Button>}
-                        </>:null}
+                        :plan.length?<Button size="sm" onClick={()=>void batch.start(project.id,{videoOptions:{sheetMode,prioritySceneIds:priorityScenes}})}><Sparkles size={15}/> {paused?'이어서 만들기':'미디어 한 번에 만들기'}</Button>:null}
                     </div>
                   </div>
                   {active&&<div className="media-batch-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><span style={{width:`${pct}%`}}/></div>}
-                  {!active&&plan.length>0&&<ol className="media-batch-steps">{plan.map((st,i)=><li key={i} className={`kind-${st.kind}`}>{st.sceneId||''} <small>{BATCH_KIND_LABEL[st.kind]}</small></li>)}</ol>}
+                  {fixedOrder.length>0&&<ol className="media-batch-steps" aria-label="고정 작업 순서">
+                    {fixedOrder.map((st,i)=>{
+                      const isCurrent=active&&b?.current?.kind===st.kind&&b?.current?.sceneId===st.sceneId;
+                      return <li key={`${st.kind}-${st.sceneId||'bgm'}-${i}`} className={`kind-${st.kind} ${st.completed?'is-done':''} ${isCurrent?'is-current':''}`}>
+                        {st.completed&&<Check size={12}/>}
+                        <span>{st.sceneId||''} <small>{BATCH_KIND_LABEL[st.kind]}</small></span>
+                      </li>;
+                    })}
+                  </ol>}
                 </Card>;
             })()}
             {(()=>{
               const mediaPlan=planMediaBatch(project);
               const imgPass=inspectImagePass(project);
+              const counts=summarizeMediaCounts(project);
               const imageStepsPending=mediaPlan.some(st=>st.kind==='image'||st.kind==='reference')||!imgPass.ready;
-              const videoImageBlockHint=`이미지를 모두 만든 뒤에 동영상을 만들 수 있어요 (${imgPass.summaryText})`;
-              const orderedScenes=orderScenesByMediaBatch(project,mediaPlan);
+              const videoImageBlockHint='모든 이미지와 기준 이미지를 먼저 만든 뒤에 동영상을 만들 수 있어요';
+              // 중요: 화면 표시용 장면 목록은 완료 여부 때문에 뒤로 밀리거나 바뀌지 않도록 스토리보드 순서로 항상 고정한다.
+              const fixedScenes=getFixedScenesForDisplay(project);
               const busyOf=(j?:GeminiJobRecord|null)=>!!j&&!['completed','failed','cancelled'].includes(j.state);
               const needsUserOf=(pv:ReturnType<typeof phaseView>)=>pv?.phase==='needs_user'||pv?.phase==='error';
               const label:Record<'image'|'video'|'music',{name:string;obj:string}>={image:{name:'이미지',obj:'이미지를'},video:{name:'동영상',obj:'동영상을'},music:{name:'배경음악',obj:'배경음악을'}};
@@ -616,68 +642,73 @@ function App(){
                 if(job.state==='failed'&&job.executable){const u=await window.studio.gemini.jobs.retry(job.jobId);if(u){setState(u);flash('다시 생성하도록 대기열에 넣었습니다.','info');return;}}
                 await startNew();
               };
-              /**
-               * 생성물 수집 오류 시 노란 복구 카드:
-               * 1) Gemini에서 확인  2) 최근 다운로드에서 선택  3) 파일 선택  4) 드래그해서 연결 안내  5) 다시 가져오기 / 다시 생성
-               */
+              /** 연결된 미디어 연결 해제(파일은 보관함에 남김) */
+              const unlinkSceneMedia=(sceneId:string,target:'image'|'video')=>{
+                void mutate(p=>({
+                  ...p,
+                  referenceSheets:[],
+                  scenes:p.scenes.map(sc=>{
+                    if(sc.id!==sceneId)return sc;
+                    if(sc.kind==='video'){
+                      if(target==='video'){
+                        const refId=sc.referenceImageAssetId||null;
+                        return {...sc,assetId:refId,status:refId?'complete':'ready'};
+                      }
+                      // 기준 이미지 연결 해제 (완성 동영상이 있으면 동영상은 유지)
+                      const cur=sc.assetId?p.assets.find(a=>a.id===sc.assetId):undefined;
+                      const keepVideo=cur?.kind==='video'?sc.assetId:null;
+                      return {...sc,referenceImageAssetId:null,assetId:keepVideo,status:keepVideo?'complete':'ready'};
+                    }
+                    return {...sc,assetId:null,referenceImageAssetId:null,status:'ready'};
+                  })
+                }));
+              };
+              const closeMoreMenu=(e:React.MouseEvent<HTMLElement>)=>{
+                const det=e.currentTarget.closest('details');
+                if(det)det.removeAttribute('open');
+              };
               const recoveryBox=(
                 job:GeminiJobRecord|undefined|null,
                 kind:'image'|'video'|'music',
-                scene:Scene|null,
-                connectRoleLabel:string,
+                isAlreadyLinked:boolean,
                 onFileSelect:()=>void,
                 onRecentPick:(()=>void)|null,
-                setState:(u:GeminiJobRecord)=>void,
-                startNew:()=>Promise<void>
+                setState:(u:GeminiJobRecord)=>void
               )=>{
+                if(isAlreadyLinked)return null;
                 const pv=phaseView(job);
                 if(!job||!needsUserOf(pv))return null;
-                const g=guideFor(job);
-                const canRefetch=job.state==='needs_confirmation'||job.state==='waiting'||(job.state==='completed'&&job.outcome!=='applied');
-                const isCollectionOnly=!!job.mediaGeneratedOnGemini;
-                const geminiUrl=job.tab?.url||'https://gemini.google.com/';
-                return <div className="scene-image-gen-guide">
-                  <ShieldAlert size={15}/>
-                  <div className="scene-guide-body">
-                    <div className="scene-guide-title-row">
-                      <strong>
-                        {scene?`${scene.id} (${scene.title}) · `:''}
-                        {isCollectionOnly?`Gemini에서 ${label[kind].name} 생성됨 · 파일 수집 필요`:`${label[kind].obj} 자동으로 받지 못했습니다`}
-                      </strong>
-                      {job.errorCode&&<Tag tone="warning">{job.errorCode}</Tag>}
-                    </div>
-                    <p className="scene-guide-steps">
-                      ① Gemini에서 이미지 아래 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드에서 선택) → ③ <b>{connectRoleLabel}</b> 확인 → ④ 「이어서 만들기」
-                    </p>
-                    {(g?.cause||job.errorMessage)&&<small className="guide-cause">{g?.cause||job.errorMessage}</small>}
-                    {g?.fix&&<small className="guide-fix">다음 행동: {g.fix}</small>}
-                    <div className="scene-image-gen-recovery">
-                      <Button size="sm" kind="outline" title="생성된 응답이 있는 Gemini 탭을 브라우저에서 엽니다(정확한 스크롤 위치는 대화에 따라 직접 확인이 필요할 수 있습니다)" onClick={()=>void window.studio.sources.openExternal(geminiUrl)}>Gemini에서 확인</Button>
-                      {onRecentPick&&<Button size="sm" onClick={onRecentPick}><FolderOpen size={13}/> 최근 다운로드에서 선택 ({connectRoleLabel})</Button>}
-                      <Button size="sm" kind={onRecentPick?'secondary':'primary'} onClick={onFileSelect}><Upload size={13}/> 파일 선택 ({connectRoleLabel})</Button>
-                      {canRefetch&&<Button size="sm" kind="secondary" title="프롬프트를 다시 보내지 않고 Gemini 대화에서 동일 응답의 다운로드를 다시 시도합니다" onClick={()=>void refetch(job,setState)}><RotateCcw size={13}/> 다시 가져오기</Button>}
-                      {(job.executable||job.state==='completed')&&<Button size="sm" kind="outline" disabled={kind==='video'&&imageStepsPending} title={kind==='video'&&imageStepsPending?videoImageBlockHint:'Gemini에 프롬프트를 다시 보냅니다(사용자 확인 후)'} onClick={()=>void regenerate(job,kind,setState,startNew)}><Sparkles size={13}/> 다시 생성</Button>}
-                    </div>
-                    {(job.errorMessage||job.diagnostics||job.resultText)&&<details className="guide-raw-details"><summary>오류 원문 및 진단 펼쳐 보기</summary><pre>{[job.errorCode?`코드: ${job.errorCode}`:'',job.errorMessage?`메시지: ${job.errorMessage}`:'',job.resultText?`응답 텍스트: ${job.resultText}`:'',job.diagnostics||''].filter(Boolean).join('\n')}</pre></details>}
+                const isReadyToDownload=job.errorCode==='READY_FOR_USER_DOWNLOAD'||!!job.mediaGeneratedOnGemini;
+                const canRefetch=!isReadyToDownload&&(job.state==='needs_confirmation'||job.state==='waiting'||(job.state==='completed'&&job.outcome!=='applied'));
+                return <div className="scene-image-gen-guide is-compact">
+                  {isReadyToDownload?<Sparkles size={14}/>:<ShieldAlert size={14}/>}
+                  <span className="guide-compact-text">
+                    {isReadyToDownload
+                      ?`✨ Gemini에서 ${label[kind].name} 생성 완료 — Gemini에서 다운로드 버튼을 누르면 자동 연결됩니다`
+                      :`${label[kind].name} 자동 연결 안 됨 — 다운로드한 파일을 선택해 연결해 주세요`}
+                  </span>
+                  <div className="scene-image-gen-recovery">
+                    {onRecentPick&&<Button size="sm" onClick={onRecentPick}><FolderOpen size={12}/> 최근 다운로드에서 선택</Button>}
+                    <Button size="sm" kind={onRecentPick?'secondary':'primary'} onClick={onFileSelect}><Upload size={12}/> 파일 선택</Button>
+                    {canRefetch&&<Button size="sm" kind="ghost" title="프롬프트를 다시 보내지 않고 Gemini 대화에서 다시 받기를 시도합니다" onClick={()=>void refetch(job,setState)}><RotateCcw size={12}/> 다시 가져오기</Button>}
                   </div>
                 </div>;
               };
               const cancelJob=async(job:GeminiJobRecord,setState:(u:GeminiJobRecord)=>void,name:string)=>{const u=await window.studio.gemini.jobs.cancel(job.jobId);if(u)setState(u);flash(`${name} 작업 취소를 요청했습니다.`,'info');};
               const bgmPromptText=getProjectBgmPrompt(project);
               const audioAssets=project.assets.filter(a=>a.kind==='audio');
-              const selectedBgm=audioAssets.find(a=>a.id===project.assembly.bgmAssetId);
+              const selectedBgm=audioAssets.find(a=>a.id===project.assembly.bgmAssetId)||audioAssets[0]||null;
               const mJob=freshJob(musicJob);const mpv=phaseView(mJob);
               const musicActive=busyOf(mJob);
               const musicWorking=musicActive&&!needsUserOf(mpv);
 
-              // 공통 시각 참조 관리 & 영상 제작 준비 데이터
+              // 내부 참조 시트/프롬프트 데이터 (기본 화면에서는 숨기고 고급 토글을 열었을 때만 표시)
               const completedSceneImages=collectProjectSceneImages(project);
               const refPlan=planReferenceSheets(project,{mode:sheetMode,prioritySceneIds:priorityScenes});
               const cachedSheets=project.referenceSheets||[];
               const videoScenes=project.scenes.filter(s=>s.kind==='video');
               const activePrepScene=videoScenes.find(s=>s.id===prepSceneId)||videoScenes[0]||null;
               const activePrepRef=activePrepScene?findSceneReferenceImage(project,activePrepScene.id):null;
-              const activePrepJob=activePrepScene?freshJob(videoJobs[activePrepScene.id]):null;
               const activePrepPrompt=activePrepScene&&activePrepScene.videoPrompt?.trim()
                 ?makeVideoGenerationPrompt(project,activePrepScene.id,{
                     hasReferenceImage:!!activePrepRef,
@@ -693,13 +724,17 @@ function App(){
               const sceneCard=<Card className="scene-image-gen-card">
                 <div className="subsection-head">
                   <div>
-                    <h3>장면별 미디어 ({imgPass.summaryText})</h3>
-                    <p className="muted-text">모든 장면의 이미지와 영상 기준 이미지를 시나리오 순서대로 먼저 완성한 뒤 동영상을 제작합니다. 다운로드한 이미지·영상 파일을 장면 카드로 직접 끌어놓아(드래그앤드롭) 연결할 수도 있습니다.</p>
+                    <h3>장면별 미디어 목록</h3>
+                    <p className="muted-text">항상 시나리오 순서대로 고정되어 표시됩니다. 완료된 이미지·기준 이미지·동영상은 카드에 그대로 유지됩니다.</p>
                   </div>
-                  <Tag tone={imgPass.ready?'success':'accent'}>{project.scenes.filter(s=>!!sceneAsset(project,s)).length} / {project.scenes.length} 장면 연결됨</Tag>
+                  <div className="media-summary-badges">
+                    {counts.imageTotal>0&&<Tag tone={counts.imageDone===counts.imageTotal?'success':'accent'}>이미지 {counts.imageDone}/{counts.imageTotal}</Tag>}
+                    {counts.referenceTotal>0&&<Tag tone={counts.referenceDone===counts.referenceTotal?'success':'accent'}>기준 이미지 {counts.referenceDone}/{counts.referenceTotal}</Tag>}
+                    {counts.videoTotal>0&&<Tag tone={counts.videoDone===counts.videoTotal?'success':'accent'}>동영상 {counts.videoDone}/{counts.videoTotal}</Tag>}
+                  </div>
                 </div>
                 {project.scenes.length===0?<Empty title="스토리보드 장면이 없습니다" description="먼저 스토리보드와 생성 프롬프트를 준비하면 장면별로 Gemini 이미지·동영상을 생성할 수 있습니다." action={<Button size="sm" onClick={()=>go('storyboard')}>스토리보드로 이동</Button>}/>:<div className="scene-image-gen-list">
-                  {orderedScenes.map(s=>{
+                  {fixedScenes.map(s=>{
                     const linked=sceneAsset(project,s);
                     const isVideo=s.kind==='video';
                     const mainKind:'image'|'video'=isVideo?'video':'image';
@@ -716,21 +751,11 @@ function App(){
                     const videoAsset=isVideo&&linked?.kind==='video'?linked:null;
                     const videoLinked=!!videoAsset;
 
-                    // 장면별 이미지/영상 상태 배지 계산
                     const imgBusy=busyOf(imgJob);const vidBusy=busyOf(vidJob);
                     const imgNeeds=needsUserOf(phaseView(imgJob));const vidNeeds=needsUserOf(phaseView(vidJob));
-                    const imgStateLabel=imageAsset
-                      ?(isVideo?'영상 기준 이미지 준비 완료':'이미지 연결 완료')
-                      :imgNeeds?(imgJob?.mediaGeneratedOnGemini?'생성됨 · 파일 수집 필요':'이미지 수집 필요')
-                      :imgBusy?'이미지 생성 중'
-                      :'이미지 생성 전';
-                    const imgStateTone:'success'|'warning'|'accent'|'muted'=imageAsset?'success':imgNeeds?'warning':imgBusy?'accent':'muted';
-                    const vidStateLabel=videoLinked
-                      ?'영상 연결 완료'
-                      :vidNeeds?(vidJob?.mediaGeneratedOnGemini?'영상 생성됨 · 파일 수집 필요':'영상 확인 필요')
-                      :vidBusy?'영상 생성 중'
-                      :refImage?'영상 기준 이미지 준비됨':'기준 이미지 대기';
-                    const vidStateTone:'success'|'warning'|'accent'|'muted'=videoLinked?'success':vidNeeds?'warning':vidBusy?'accent':refImage?'accent':'muted';
+                    const imgGenerating=imgBusy&&!imgNeeds;const vidGenerating=vidBusy&&!vidNeeds;
+                    const imgReadyDownload=imgNeeds&&(imgJob?.errorCode==='READY_FOR_USER_DOWNLOAD'||!!imgJob?.mediaGeneratedOnGemini);
+                    const vidReadyDownload=vidNeeds&&(vidJob?.errorCode==='READY_FOR_USER_DOWNLOAD'||!!vidJob?.mediaGeneratedOnGemini);
 
                     const startMain=()=>isVideo?startSceneVideo(s.id,{useReferenceImage:true}):startSceneImage(s.id);
                     const startOther=()=>isVideo?startSceneImage(s.id):startSceneVideo(s.id);
@@ -739,232 +764,225 @@ function App(){
                     const copyOther=()=>void (isVideo?copySceneImagePrompt(s.id):copySceneVideoPrompt(s.id));
                     const mainActive=busyOf(mainJob);const otherActive=busyOf(otherJob);
                     const mainWorking=mainActive&&!needsUserOf(mainPv);
+                    const otherWorking=otherActive&&!needsUserOf(otherPv);
+                    const triggerSceneImage=async()=>{
+                      if(imgJob&&imgJob.state==='needs_confirmation'){
+                        await regenerate(imgJob,'image',setImg,()=>startSceneImage(s.id));
+                        return;
+                      }
+                      await startSceneImage(s.id);
+                    };
+                    const triggerSceneVideo=async()=>{
+                      if(vidJob&&vidJob.state==='needs_confirmation'){
+                        await regenerate(vidJob,'video',setVid,()=>startSceneVideo(s.id,{useReferenceImage:true}));
+                        return;
+                      }
+                      await startMain();
+                    };
                     const otherName=label[isVideo?'image':'video'].name;
-                    const connectRoleForImage=isVideo?`${s.id} · 영상 기준 이미지로 연결`:`${s.id} · 이미지로 연결`;
-                    const connectRoleForVideo=`${s.id} · 완성 동영상으로 연결`;
+                    const connectRoleForImage=isVideo?`${s.id} · 기준 이미지`:`${s.id} · 이미지`;
+                    const connectRoleForVideo=`${s.id} · 동영상`;
                     const onImportImage=async()=>{const res=await studio.importAssets(s.id,'image');if(res){const linkedNow=res.scenes.find(x=>x.id===s.id)?.referenceImageAssetId||res.scenes.find(x=>x.id===s.id)?.assetId;if(linkedNow)setActiveAsset(linkedNow);}};
                     const onImportVideo=async()=>{const res=await studio.importAssets(s.id,'video');if(res){const linkedNow=res.scenes.find(x=>x.id===s.id)?.assetId;if(linkedNow)setActiveAsset(linkedNow);}};
-                    const onImportAny=async()=>{const expected:AssetKind=isVideo?(refImage?'video':'image'):'image';const res=await studio.importAssets(s.id,expected);if(res){const linkedNow=res.scenes.find(x=>x.id===s.id)?.assetId||res.scenes.find(x=>x.id===s.id)?.referenceImageAssetId;if(linkedNow)setActiveAsset(linkedNow);}};
                     const mainLabel=isVideo
-                      ?(refImage?(videoLinked?'기준 이미지로 동영상 다시 생성':'기준 이미지로 동영상 생성'):(videoLinked?'동영상 다시 생성':'Gemini로 동영상 생성'))
-                      :(linked?`${label[mainKind].name} 다시 생성`:'Gemini로 이미지 생성');
+                      ?(videoLinked?'동영상 다시 생성':'동영상 생성')
+                      :(imageAsset?'이미지 다시 생성':'Gemini로 이미지 생성');
                     const isDragOver=dragOverSceneId===s.id;
                     return <div
                       key={s.id}
-                      className={`scene-image-gen-row ${linked||refImage?'has-asset':''} ${isDragOver?'is-drag-over':''}`}
+                      className={`scene-image-gen-row ${imageAsset||videoAsset?'has-asset':''} ${isDragOver?'is-drag-over':''}`}
                       onDragOver={e=>{e.preventDefault();e.stopPropagation();if(dragOverSceneId!==s.id)setDragOverSceneId(s.id);}}
                       onDragLeave={e=>{e.preventDefault();e.stopPropagation();if(dragOverSceneId===s.id)setDragOverSceneId(null);}}
                       onDrop={e=>{e.preventDefault();e.stopPropagation();void handleSceneCardDrop(s,e.dataTransfer?.files||null);}}
                     >
                       {isVideo?<div className="scene-dual-thumbs">
-                        <div className="scene-thumb-box" onClick={()=>{if(refImage)setActiveAsset(refImage.id);}} title={refImage?`기준 이미지: ${refImage.name}`:'영상 기준 이미지 미연결 (파일을 끌어놓아 연결 가능)'}>
+                        <div className={`scene-thumb-box ${refImage?'is-attached':''}`} onClick={()=>{if(refImage)setActiveAsset(refImage.id);}} title={refImage?`기준 이미지 첨부됨: ${refImage.name}`:'기준 이미지 미연결'}>
                           <Photo project={project} asset={refImage||undefined}/>
-                          <span className="thumb-badge">기준 이미지</span>
+                          <span className="thumb-badge">{refImage?'기준 이미지 ✓':'기준 이미지'}</span>
                         </div>
-                        <div className="scene-thumb-box" onClick={()=>{if(videoAsset)setActiveAsset(videoAsset.id);}} title={videoAsset?`완성 영상: ${videoAsset.name}`:'완성 동영상 미연결'}>
+                        <div className={`scene-thumb-box ${videoAsset?'is-attached':''}`} onClick={()=>{if(videoAsset)setActiveAsset(videoAsset.id);}} title={videoAsset?`동영상 첨부됨: ${videoAsset.name}`:'동영상 미연결'}>
                           <Photo project={project} asset={videoAsset||undefined}/>
-                          <span className="thumb-badge">완성 영상</span>
+                          <span className="thumb-badge">{videoAsset?'동영상 ✓':'동영상'}</span>
                         </div>
-                      </div>:<div className="scene-image-gen-thumb" onClick={()=>{if(linked)setActiveAsset(linked.id);}}>
-                        <Photo project={project} asset={linked}/>
+                      </div>:<div className={`scene-image-gen-thumb ${imageAsset?'is-attached':''}`} onClick={()=>{if(imageAsset)setActiveAsset(imageAsset.id);}}>
+                        <Photo project={project} asset={imageAsset||undefined}/>
                       </div>}
                       <div className="scene-image-gen-main">
                         <div className="scene-image-gen-top">
-                          <strong>{s.id} · {s.title}</strong>
+                          <strong>{s.id} — {isVideo?'기준 이미지 + 동영상':'이미지'} · {s.title}</strong>
                           <KindBadge kind={s.kind}/>
-                          <Tag tone={imgStateTone}><ImageIcon size={11}/> {imgStateLabel}{imageAsset?` (${imageAsset.name})`:''}</Tag>
-                          {isVideo&&<Tag tone={vidStateTone}><Film size={11}/> {vidStateLabel}{videoAsset?` (${videoAsset.name})`:''}</Tag>}
-                          {mainPv&&<Tag tone={mainPv.tone==='danger'?'warning':mainPv.tone}>{label[mainKind].name} · {mainPv.label}</Tag>}
-                          {otherPv&&<Tag tone={otherPv.tone==='danger'?'warning':otherPv.tone}>{otherName} · {otherPv.label}</Tag>}
+                          {isVideo?<>
+                            {refImage
+                              ?<Tag tone="success"><Check size={12}/> 기준 이미지 연결됨 · {refImage.name}</Tag>
+                              :imgReadyDownload?<Tag tone="warning">기준 이미지 생성 완료 · 다운로드 대기</Tag>
+                              :<Tag tone={imgGenerating?'accent':'muted'}>{imgGenerating?'기준 이미지 생성 중…':'기준 이미지 미연결'}</Tag>}
+                            {videoAsset
+                              ?<Tag tone="success"><Check size={12}/> 동영상 연결됨 · {videoAsset.name}</Tag>
+                              :vidReadyDownload?<Tag tone="warning">동영상 생성 완료 · 다운로드 대기</Tag>
+                              :<Tag tone={vidGenerating?'accent':'muted'}>{vidGenerating?'동영상 생성 중…':'동영상 미연결'}</Tag>}
+                          </>:<>
+                            {imageAsset
+                              ?<Tag tone="success"><Check size={12}/> 연결됨 · {imageAsset.name}</Tag>
+                              :imgReadyDownload?<Tag tone="warning">생성 완료 · 다운로드 대기</Tag>
+                              :<Tag tone={imgGenerating?'accent':'muted'}>{imgGenerating?'이미지 생성 중…':'미디어 미연결'}</Tag>}
+                          </>}
                         </div>
                         {mainPrompt?<p className="scene-image-gen-prompt">{mainPrompt}</p>:<p className="scene-image-gen-noprompt">{label[mainKind].name} 프롬프트가 비어 있습니다. 생성 프롬프트 단계에서 먼저 작성해 주세요.</p>}
-                        {isVideo&&!s.imagePrompt?.trim()&&!refImage&&<p className="scene-image-gen-noprompt">영상 기준 이미지 프롬프트가 비어 있습니다. 기준 이미지를 수동으로 가져와 연결하거나 이미지 프롬프트를 입력해 주세요.</p>}
-                        <div className="scene-quick-import-row">
-                          <Button size="sm" kind="ghost" onClick={()=>void openRecentDownloadsPicker(s.id,isVideo&&refImage&&!imgNeeds?'video':'image',isVideo&&refImage&&!imgNeeds?connectRoleForVideo:connectRoleForImage)}><FolderOpen size={12}/> 최근 다운로드에서 선택</Button>
-                          <Button size="sm" kind="ghost" onClick={()=>void onImportAny()}><Upload size={12}/> 파일 선택 ({isVideo?(refImage&&!imgNeeds?'동영상':'기준 이미지'):'이미지'})</Button>
-                          <span className="drop-hint-inline">또는 파일을 이 카드로 드래그해서 연결</span>
-                        </div>
                         {recoveryBox(
                           mainJob,
                           mainKind,
-                          s,
-                          isVideo?connectRoleForVideo:connectRoleForImage,
+                          isVideo?videoLinked:!!imageAsset,
                           ()=>void (isVideo?onImportVideo():onImportImage()),
                           ()=>void openRecentDownloadsPicker(s.id,mainKind,isVideo?connectRoleForVideo:connectRoleForImage),
-                          setMain,
-                          startMain
+                          setMain
                         )}
                         {recoveryBox(
                           otherJob,
                           isVideo?'image':'video',
-                          s,
-                          isVideo?connectRoleForImage:connectRoleForVideo,
+                          isVideo?!!refImage:videoLinked,
                           ()=>void (isVideo?onImportImage():onImportVideo()),
                           ()=>void openRecentDownloadsPicker(s.id,isVideo?'image':'video',isVideo?connectRoleForImage:connectRoleForVideo),
-                          setOther,
-                          startOther
+                          setOther
                         )}
                       </div>
                       <div className="scene-image-gen-actions">
                         <div className="scene-media-btn-row">
-                          {isVideo&&!refImage&&<Button size="sm" kind={imageStepsPending?'primary':'outline'} disabled={!otherPrompt||otherActive} title={otherPrompt?'시나리오 순서에 따라 기준 이미지를 먼저 생성합니다':'이미지 프롬프트가 없습니다'} onClick={()=>void startSceneImage(s.id)}><ImageIcon size={14}/> 기준 이미지 먼저 만들기</Button>}
-                          {!mainPrompt?<Button size="sm" kind="outline" onClick={()=>go('prompt')}>프롬프트 작성</Button>
-                            :mainWorking?<Button size="sm" kind="secondary" disabled>{isVideo?<Film size={14}/>:<Sparkles size={14}/>} {mainPv?.label||'생성 중…'}</Button>
-                            :mainActive?null
-                            :<Button size="sm" kind={isVideo&&!refImage?'outline':'primary'} disabled={isVideo&&(imageStepsPending||!refImage)} title={isVideo&&imageStepsPending?videoImageBlockHint:isVideo&&!refImage?'기준 이미지를 먼저 만들거나 연결해 주세요(또는 … 메뉴에서 텍스트 전용 선택)':undefined} onClick={()=>void startMain()}>{isVideo?<Film size={14}/>:<Sparkles size={14}/>} {mainLabel}</Button>}
+                          {isVideo?<>
+                            {otherWorking
+                              ?<Button size="sm" kind="secondary" disabled><ImageIcon size={14}/> {otherPv?.label||'기준 이미지 생성 중…'}</Button>
+                              :!refImage&&<>
+                                {!imgReadyDownload&&<Button size="sm" kind="primary" disabled={!otherPrompt||otherWorking} title={otherPrompt?'이 동영상 장면의 기준 이미지를 생성합니다':'이미지 프롬프트가 없습니다'} onClick={()=>void triggerSceneImage()}><ImageIcon size={14}/> 기준 이미지 생성</Button>}
+                                <Button size="sm" kind="outline" onClick={()=>void openRecentDownloadsPicker(s.id,'image',connectRoleForImage)}><FolderOpen size={13}/> 기준 이미지 연결</Button>
+                              </>}
+                            {mainWorking
+                              ?<Button size="sm" kind="secondary" disabled><Film size={14}/> {mainPv?.label||'동영상 생성 중…'}</Button>
+                              :refImage&&!videoLinked&&<>
+                                {!mainPrompt?<Button size="sm" kind="outline" onClick={()=>go('prompt')}>프롬프트 작성</Button>
+                                  :!vidReadyDownload&&<Button size="sm" kind="primary" disabled={imageStepsPending||mainWorking} title={imageStepsPending?videoImageBlockHint:undefined} onClick={()=>void triggerSceneVideo()}><Film size={14}/> 동영상 생성</Button>}
+                                <Button size="sm" kind="outline" onClick={()=>void openRecentDownloadsPicker(s.id,'video',connectRoleForVideo)}><FolderOpen size={13}/> 동영상 연결</Button>
+                              </>}
+                          </>:<>
+                            {mainWorking
+                              ?<Button size="sm" kind="secondary" disabled><Sparkles size={14}/> {mainPv?.label||'이미지 생성 중…'}</Button>
+                              :!imageAsset&&<>
+                                {!mainPrompt?<Button size="sm" kind="outline" onClick={()=>go('prompt')}>프롬프트 작성</Button>
+                                  :!imgReadyDownload&&<Button size="sm" kind="primary" disabled={mainWorking} onClick={()=>void triggerSceneImage()}><Sparkles size={14}/> 이미지 생성</Button>}
+                                <Button size="sm" kind="outline" onClick={()=>void openRecentDownloadsPicker(s.id,'image',connectRoleForImage)}><FolderOpen size={13}/> 이미지 연결</Button>
+                              </>}
+                          </>}
                           <details className="more-menu">
-                            <summary aria-label="더 보기" title="더 보기"><MoreHorizontal size={15}/></summary>
+                            <summary aria-label="이미지 연결 및 재생성 메뉴" title="이미지 연결 · 재생성 · 메뉴"><MoreHorizontal size={15}/></summary>
                             <div className="more-menu-list">
-                              {mainPrompt&&<button type="button" onClick={copyMain}><Copy size={13}/> {label[mainKind].name} 프롬프트 복사</button>}
-                              {isVideo&&mainPrompt&&<button type="button" disabled={mainActive} onClick={()=>void startTextVideo()}><Film size={13}/> 텍스트만으로 동영상 생성</button>}
-                              {isVideo&&refImage&&<button type="button" disabled={!otherPrompt||otherActive} title={otherPrompt?'':'이미지 프롬프트가 없습니다'} onClick={()=>void startSceneImage(s.id)}><ImageIcon size={13}/> 기준 이미지 다시 만들기</button>}
-                              {!isVideo&&<button type="button" disabled={!otherPrompt||otherActive||imageStepsPending} title={imageStepsPending?videoImageBlockHint:otherPrompt?'':`${otherName} 프롬프트가 없습니다`} onClick={()=>void startOther()}><Film size={13}/> 동영상으로도 만들기</button>}
-                              {otherPrompt&&<button type="button" onClick={copyOther}><Copy size={13}/> {otherName} 프롬프트 복사</button>}
-                              <button type="button" onClick={()=>void openRecentDownloadsPicker(s.id,'image',connectRoleForImage)}><FolderOpen size={13}/> 최근 다운로드에서 이미지 연결</button>
-                              {isVideo&&<button type="button" onClick={()=>void openRecentDownloadsPicker(s.id,'video',connectRoleForVideo)}><FolderOpen size={13}/> 최근 다운로드에서 동영상 연결</button>}
-                              <button type="button" onClick={()=>void onImportImage()}><Upload size={13}/> 파일 선택 ({connectRoleForImage})</button>
-                              {isVideo&&<button type="button" onClick={()=>void onImportVideo()}><Upload size={13}/> 파일 선택 ({connectRoleForVideo})</button>}
+                              <button type="button" onClick={e=>{closeMoreMenu(e);void openRecentDownloadsPicker(s.id,'image',connectRoleForImage);}}><FolderOpen size={13}/> {isVideo?(refImage?'기준 이미지 교체 (최근 다운로드)':'최근 다운로드에서 기준 이미지 연결'):(imageAsset?'이미지 교체 (최근 다운로드)':'최근 다운로드에서 이미지 연결')}</button>
+                              <button type="button" onClick={e=>{closeMoreMenu(e);void onImportImage();}}><Upload size={13}/> {isVideo?(refImage?'기준 이미지 파일 선택 (교체)':'파일 선택으로 기준 이미지 연결'):(imageAsset?'이미지 파일 선택 (교체)':'파일 선택으로 이미지 연결')}</button>
+                              <button type="button" disabled={isVideo?(!otherPrompt||otherWorking):(!mainPrompt||mainWorking)} onClick={e=>{closeMoreMenu(e);void triggerSceneImage();}}><Sparkles size={13}/> {isVideo?(refImage||imgReadyDownload?'기준 이미지 재생성':'기준 이미지 생성'):(imageAsset||imgReadyDownload?'이미지 재생성':'Gemini로 이미지 생성')}</button>
+                              {isVideo&&<>
+                                <hr className="more-menu-divider"/>
+                                <button type="button" onClick={e=>{closeMoreMenu(e);void openRecentDownloadsPicker(s.id,'video',connectRoleForVideo);}}><FolderOpen size={13}/> {videoLinked?'동영상 교체 (최근 다운로드)':'최근 다운로드에서 동영상 연결'}</button>
+                                <button type="button" onClick={e=>{closeMoreMenu(e);void onImportVideo();}}><Upload size={13}/> {videoLinked?'동영상 파일 선택 (교체)':'파일 선택으로 동영상 연결'}</button>
+                                <button type="button" disabled={!mainPrompt||mainWorking||imageStepsPending||!refImage} title={imageStepsPending?videoImageBlockHint:!refImage?'기준 이미지를 먼저 연결해 주세요':undefined} onClick={e=>{closeMoreMenu(e);void triggerSceneVideo();}}><Film size={13}/> {videoLinked||vidReadyDownload?'동영상 재생성':'Gemini로 동영상 생성'}</button>
+                                {mainPrompt&&<button type="button" disabled={mainWorking} onClick={e=>{closeMoreMenu(e);void startTextVideo();}}><Film size={13}/> 텍스트만으로 동영상 생성</button>}
+                              </>}
+                              <hr className="more-menu-divider"/>
+                              {mainPrompt&&<button type="button" onClick={e=>{closeMoreMenu(e);copyMain();}}><Copy size={13}/> {label[mainKind].name} 프롬프트 복사</button>}
+                              {otherPrompt&&<button type="button" onClick={e=>{closeMoreMenu(e);copyOther();}}><Copy size={13}/> {otherName} 프롬프트 복사</button>}
+                              {!isVideo&&otherPrompt&&<button type="button" disabled={otherWorking||imageStepsPending} title={imageStepsPending?videoImageBlockHint:undefined} onClick={e=>{closeMoreMenu(e);void startOther();}}><Film size={13}/> 동영상으로도 만들기</button>}
+                              {imageAsset&&<button type="button" className="menu-danger" onClick={e=>{closeMoreMenu(e);unlinkSceneMedia(s.id,'image');}}><X size={13}/> {isVideo?'기준 이미지 연결 해제':'이미지 연결 해제'}</button>}
+                              {isVideo&&videoAsset&&<button type="button" className="menu-danger" onClick={e=>{closeMoreMenu(e);unlinkSceneMedia(s.id,'video');}}><X size={13}/> 동영상 연결 해제</button>}
                             </div>
                           </details>
                         </div>
-                        <div className="scene-media-btn-row">
-                          {mainActive&&mainJob&&<Button size="sm" kind="ghost" onClick={()=>void cancelJob(mainJob,setMain,label[mainKind].name)}>{label[mainKind].name} 취소</Button>}
-                          {otherActive&&otherJob&&<Button size="sm" kind="ghost" onClick={()=>void cancelJob(otherJob,setOther,otherName)}>{otherName} 취소</Button>}
-                        </div>
+                        {(mainWorking||otherWorking)&&<div className="scene-media-btn-row">
+                          {mainWorking&&mainJob&&<Button size="sm" kind="ghost" onClick={()=>void cancelJob(mainJob,setMain,label[mainKind].name)}>{label[mainKind].name} 취소</Button>}
+                          {otherWorking&&otherJob&&<Button size="sm" kind="ghost" onClick={()=>void cancelJob(otherJob,setOther,otherName)}>{otherName} 취소</Button>}
+                        </div>}
                       </div>
                     </div>;
                   })}
                 </div>}
               </Card>;
 
-              // 공통 시각 참조 관리 & 영상 제작 준비 카드
-              const styleRefCard=project.scenes.length>0?<Card className="style-ref-card">
-                <div className="subsection-head">
-                  <div>
-                    <h3>공통 시각 참조 관리 및 영상 제작 준비</h3>
-                    <p className="muted-text">
-                      Gemini 동영상 모드는 새 채팅에서 열리므로, 완성된 작품 이미지 전체({completedSceneImages.length}/{project.scenes.length}장)를 공통 시각 참조로 묶고 매 영상 요청마다 해당 장면의 원본 기준 이미지를 함께 첨부합니다(총 5장 상한).
-                    </p>
-                  </div>
-                  <div className="action-group">
-                    <Tag tone={imgPass.ready?'success':'warning'}>
-                      {imgPass.ready?`전체 이미지 포함 확인됨 (${completedSceneImages.length}장)`:`누락 이미지 ${imgPass.missingScenes.length}건`}
-                    </Tag>
-                    <Tag tone="accent">{refPlan.mode==='sheets'?`참조 시트 모드 (${refPlan.sheetGroups.length}장 + 기준 1장)`:`개별 첨부 모드 (${completedSceneImages.length}장 이내)`}</Tag>
-                  </div>
-                </div>
-
-                {refPlan.qualityWarning&&<div className="review-needed-banner"><ShieldAlert size={15}/><div><strong>일관성 저하 위험 안내 (다수 장면 시트 구성)</strong><span>{refPlan.qualityWarning}</span></div></div>}
-
-                <div className="style-ref-controls">
-                  <label className="style-ref-mode-select">
-                    <span>참조 구성 방식</span>
-                    <select value={sheetMode} onChange={e=>setSheetMode(e.target.value as 'auto'|'split'|'selected'|'quality')}>
-                      <option value="auto">자동 (전체 이미지 포함 · 4장 이하 개별 / 5장 이상 시트 1~4장)</option>
-                      <option value="split">시트 분할 우선 (전체 이미지 포함 · 최대 4장으로 여유 있게 분할)</option>
-                      <option value="quality">품질 우선 모드 (전체 이미지 포함 · 시트당 타일 크기 확대)</option>
-                      <option value="selected">주요 참조 원본 추가 + 전체 시트 결합 (총 5장 이내)</option>
-                    </select>
-                  </label>
-                  {completedSceneImages.length>=5&&<Button size="sm" kind="secondary" onClick={async()=>{
-                    const r=await studio.buildReferenceSheets({force:true,mode:sheetMode,prioritySceneIds:priorityScenes});
-                    if(r)flash(`공통 스타일 참조 시트 ${r.sheets.length}장을 생성했습니다(전체 ${completedSceneImages.length}장 포함).`,'success');
-                  }}><RotateCcw size={13}/> 참조 시트 생성 / 다시 만들기</Button>}
-                </div>
-
-                <div className="style-ref-inclusion">
-                  <div>
-                    <strong>포함된 장면 이미지 ({completedSceneImages.length}개):</strong>{' '}
-                    {completedSceneImages.length?completedSceneImages.map(e=>`${e.scene.id}(${e.asset.name})`).join(' · '):'아직 완성된 이미지가 없습니다.'}
-                  </div>
-                  {imgPass.missingScenes.length>0&&<div className="missing-scenes-text">
-                    <strong>누락된 장면 ({imgPass.missingScenes.length}개):</strong>{' '}
-                    {imgPass.missingScenes.map(m=>`${m.sceneId}(${m.missingReason==='NO_IMAGE_PROMPT'?'프롬프트 없음':'이미지 미연결'})`).join(' · ')}
-                  </div>}
-                </div>
-
-                {completedSceneImages.length>=5&&<div className="sheet-priority-row">
-                  <small className="muted-text">주요 캐릭터·장소 원본 추가 선택(선택 시 시트 수를 줄여 5장 상한 내에서 원본을 별도 첨부):</small>
-                  <div className="sheet-priority-chips">
-                    {completedSceneImages.map(e=>{
-                      const on=priorityScenes.includes(e.scene.id);
-                      return <button
-                        key={e.scene.id}
-                        type="button"
-                        className={`chip ${on?'chip-accent':''}`}
-                        onClick={()=>setPriorityScenes(old=>on?old.filter(x=>x!==e.scene.id):[...old,e.scene.id].slice(0,2))}
-                      >{on?'✓ ':''}{e.scene.id} ({e.asset.name})</button>;
-                    })}
-                  </div>
-                </div>}
-
-                {cachedSheets.length>0&&<div className="reference-sheet-grid">
-                  {cachedSheets.map(sh=><div key={sh.id} className="reference-sheet-item">
-                    <div className="reference-sheet-thumb">
-                      <img src={`gomo-asset://media/${project.id}/${sh.id}?t=${encodeURIComponent(sh.createdAt)}`} alt={sh.name}/>
-                    </div>
-                    <div className="reference-sheet-meta">
-                      <strong>{sh.name}</strong>
-                      <small>포함 장면: {sh.sceneIds.join(', ')} ({sh.gridCols}×{sh.gridRows} 격자 · {fileSize(sh.bytes)})</small>
-                      <Button size="sm" kind="ghost" onClick={()=>void window.studio.assets.revealReferenceSheet?.(project.id,sh.id)}><FolderOpen size={12}/> 탐색기에서 열기</Button>
-                    </div>
-                  </div>)}
-                </div>}
-
-                {videoScenes.length>0&&<details className="automation-details video-prep-details" open={!imgPass.ready||videoScenes.some(v=>needsUserOf(phaseView(freshJob(videoJobs[v.id]))))}>
-                  <summary><Film size={14}/> 영상 제작 준비 (새 채팅 전환 · 첨부 체크리스트 · 참조 프롬프트 미리보기)</summary>
-                  <div className="video-prep-body">
-                    <div className="video-prep-row">
-                      <label>
-                        <span>점검할 동영상 장면</span>
-                        <select value={activePrepScene?.id||''} onChange={e=>setPrepSceneId(e.target.value)}>
-                          {videoScenes.map(vs=><option key={vs.id} value={vs.id}>{vs.id} · {vs.title}</option>)}
-                        </select>
-                      </label>
-                      {activePrepScene&&<div className="action-group">
-                        <Button size="sm" disabled={!imgPass.ready||!activePrepRef} title={!imgPass.ready?videoImageBlockHint:!activePrepRef?'기준 이미지가 없습니다':undefined} onClick={()=>void startSceneVideo(activePrepScene.id,{useReferenceImage:true})}><Sparkles size={13}/> 자동 준비 및 동영상 생성</Button>
-                        {activePrepPrompt&&<Button size="sm" kind="outline" onClick={()=>void copy(activePrepPrompt)}><Copy size={13}/> 전체 참조 프롬프트 복사</Button>}
-                        {activePrepRef&&<Button size="sm" kind="outline" onClick={()=>void window.studio.assets.reveal(project.id,activePrepRef.id)}><FolderOpen size={13}/> 기준 이미지 폴더 열기</Button>}
-                        {activePrepJob&&activePrepJob.state==='needs_confirmation'&&<Button size="sm" kind="secondary" onClick={async()=>{const u=await window.studio.gemini.jobs.confirm(activePrepJob.jobId);if(u)setVideoJobs(o=>({...o,[activePrepScene.id]:u}));flash('수동 준비 확인 후 다시 시도합니다.','info');}}>수동 첨부 후 계속</Button>}
-                      </div>}
-                    </div>
-                    <ul className="video-prep-checklist">
-                      <li className={imgPass.ready?'is-ok':'is-warn'}>{imgPass.ready?'✓':'•'} 모든 장면 이미지 및 영상 기준 이미지 준비 ({imgPass.summaryText})</li>
-                      <li className={activePrepRef?'is-ok':'is-warn'}>{activePrepRef?'✓':'•'} 이번 장면({activePrepScene?.id}) 원본 기준 이미지(scene-reference): {activePrepRef?`${activePrepRef.name} (${fileSize(activePrepRef.bytes)})`:'미연결'}</li>
-                      <li className={completedSceneImages.length>0?'is-ok':'is-warn'}>{completedSceneImages.length>0?'✓':'•'} 공통 스타일 참조(style-sheet): {refPlan.mode==='sheets'?`참조 시트 ${refPlan.sheetGroups.length}장 (전체 ${completedSceneImages.length}개 장면 포함)`:`개별 이미지 ${Math.max(0,completedSceneImages.filter(e=>e.asset.id!==activePrepRef?.id).length)}장`}</li>
-                      <li className={activePrepJob?.errorCode==='TOOL_MODE_SELECT_FAILED'?'is-warn':'is-ok'}>{activePrepJob?.errorCode==='TOOL_MODE_SELECT_FAILED'?'⚠':'✓'} Gemini `+ &gt; 동영상 만들기` 모드 및 새 채팅 전환 {activePrepJob?.errorCode==='TOOL_MODE_SELECT_FAILED'?'(수동 전환 필요)':'(자동 전환 및 확인 모달 처리)'}</li>
-                      <li className={activePrepJob?.errorCode==='IMAGE_ATTACH_FAILED'?'is-warn':'is-ok'}>{activePrepJob?.errorCode==='IMAGE_ATTACH_FAILED'?'⚠':'✓'} 첨부 개수 검증: {activePrepJob?.attachments?.length?`요청 첨부 ${activePrepJob.attachments.length}장 (${activePrepJob.attachments.map(a=>a.name).join(', ')})`:'전송 시 모든 첨부 미리보기 개수를 검증한 뒤 전송'}</li>
-                    </ul>
-                    {activePrepPrompt&&<pre className="video-prep-prompt-preview">{activePrepPrompt}</pre>}
-                  </div>
-                </details>}
-              </Card>:null;
-
               const bgmCard=<Card className="bgm-gen-card">
                 <div className="subsection-head">
                   <div>
-                    <h3>작품 배경음악(BGM)</h3>
-                    <p className="muted-text">장면에 연결되지 않고 BGM_01.mp3처럼 오디오 보관함에 저장되어 「최종 편집안」 배경음악 선택 목록에 나타납니다.</p>
+                    <h3>3단계 · 작품 배경음악(BGM)</h3>
+                    <p className="muted-text">이미지/기준 이미지와 동영상 제작 뒤 마지막 순서로 진행합니다.</p>
                   </div>
                   <div className="bgm-status-tags">
-                    <Tag tone={audioAssets.length?'success':'muted'}><Music2 size={12}/> 오디오 {audioAssets.length}개</Tag>
-                    <Tag tone={selectedBgm?'accent':'muted'}>선택 BGM: {selectedBgm?selectedBgm.name:'미선택'}</Tag>
+                    {audioAssets.length>0
+                      ?<Tag tone="success"><Check size={12}/> 연결됨 · {selectedBgm?selectedBgm.name:audioAssets[0].name}</Tag>
+                      :<Tag tone="muted"><Music2 size={12}/> 배경음악 미연결 (0/1 완료)</Tag>}
                     {mpv&&<Tag tone={mpv.tone==='danger'?'warning':mpv.tone}>Gemini · {mpv.label}</Tag>}
                   </div>
                 </div>
                 <div className="bgm-gen-body">
                   <div className="bgm-gen-main">
                     {bgmPromptText?<p className="scene-image-gen-prompt"><strong>BGM 프롬프트:</strong> {bgmPromptText}</p>:<p className="scene-image-gen-noprompt">작품의 배경음악 프롬프트(bgmPrompt)가 없습니다. 생성 프롬프트 단계에서 프롬프트를 먼저 생성해 주세요.</p>}
-                    {recoveryBox(mJob,'music',null,'배경음악 오디오 보관함에 추가',()=>void studio.importAssets(undefined,'audio'),()=>void openRecentDownloadsPicker('','audio','배경음악으로 추가'),u=>setMusicJob(u),startProjectMusic)}
+                    {recoveryBox(mJob,'music',audioAssets.length>0,()=>void studio.importAssets(undefined,'audio'),()=>void openRecentDownloadsPicker('','audio','배경음악으로 추가'),u=>setMusicJob(u))}
                   </div>
                   <div className="bgm-gen-actions">
-                    {!bgmPromptText?<Button size="sm" kind="outline" onClick={()=>go('prompt')}>프롬프트 단계 열기</Button>:musicWorking?<Button size="sm" kind="secondary" disabled><Music2 size={14}/> {mpv?.label||'생성 중…'}</Button>:musicActive?null:<Button size="sm" onClick={()=>void startProjectMusic()}><Music2 size={14}/> 배경음악 생성</Button>}
-                    {bgmPromptText&&<Button size="sm" kind="outline" onClick={()=>void copyProjectMusicPrompt()}><Copy size={13}/> BGM 프롬프트 복사</Button>}
+                    {!bgmPromptText?<Button size="sm" kind="outline" onClick={()=>go('prompt')}>프롬프트 단계 열기</Button>:musicWorking?<Button size="sm" kind="secondary" disabled><Music2 size={14}/> {mpv?.label||'생성 중…'}</Button>:musicActive?null:<Button size="sm" onClick={()=>void startProjectMusic()}><Music2 size={14}/> {audioAssets.length?'배경음악 다시 생성':'배경음악 생성'}</Button>}
+                    <Button size="sm" kind="outline" onClick={()=>void studio.importAssets(undefined,'audio')}><Upload size={13}/> {audioAssets.length?'음악 파일 교체/추가':'음악 파일 가져오기'}</Button>
+                    {bgmPromptText&&<Button size="sm" kind="ghost" onClick={()=>void copyProjectMusicPrompt()}><Copy size={13}/> 프롬프트 복사</Button>}
                     {musicActive&&mJob&&<Button size="sm" kind="ghost" onClick={()=>void cancelJob(mJob,u=>setMusicJob(u),'배경음악')}>배경음악 취소</Button>}
                   </div>
                 </div>
               </Card>;
-              return <>{sceneCard}{styleRefCard}{bgmCard}</>;
+
+              // 일반 사용자 화면에서는 숨기고, 필요할 때만 펼쳐 볼 수 있는 고급/디버그 토글
+              const advancedDebugSection=videoScenes.length>0?<div className="advanced-video-prep-wrap">
+                <button type="button" className="advanced-video-prep-toggle" onClick={()=>setShowAdvancedVideoPrep(v=>!v)}>
+                  <Settings2 size={13}/> {showAdvancedVideoPrep?'고급 영상 준비 정보 숨기기':'고급 영상 준비 정보 보기 (개발자/디버그용)'}
+                </button>
+                {showAdvancedVideoPrep&&<Card className="style-ref-card is-debug">
+                  <div className="subsection-head">
+                    <div>
+                      <h3>고급 영상 준비 정보 (내부 자동화 디버그)</h3>
+                      <p className="muted-text">동영상 생성 시 내부적으로 자동 구성되는 공통 참조 시트와 프롬프트 조합 정보입니다.</p>
+                    </div>
+                    <Tag tone="muted">{refPlan.mode==='sheets'?`시트 ${refPlan.sheetGroups.length}장 모드`:`개별 첨부 모드`}</Tag>
+                  </div>
+                  <div className="style-ref-controls">
+                    <label className="style-ref-mode-select">
+                      <span>참조 구성 방식</span>
+                      <select value={sheetMode} onChange={e=>setSheetMode(e.target.value as 'auto'|'split'|'selected'|'quality')}>
+                        <option value="auto">자동 (기본값)</option>
+                        <option value="split">시트 분할 우선</option>
+                        <option value="quality">품질 우선 모드</option>
+                        <option value="selected">주요 참조 원본 추가</option>
+                      </select>
+                    </label>
+                    {completedSceneImages.length>=5&&<Button size="sm" kind="secondary" onClick={async()=>{
+                      const r=await studio.buildReferenceSheets({force:true,mode:sheetMode,prioritySceneIds:priorityScenes});
+                      if(r)flash(`참조 시트 ${r.sheets.length}장을 갱신했습니다.`,'success');
+                    }}><RotateCcw size={13}/> 참조 시트 다시 만들기</Button>}
+                  </div>
+                  {cachedSheets.length>0&&<div className="reference-sheet-grid">
+                    {cachedSheets.map(sh=><div key={sh.id} className="reference-sheet-item">
+                      <div className="reference-sheet-thumb">
+                        <img src={`gomo-asset://media/${project.id}/${sh.id}?t=${encodeURIComponent(sh.createdAt)}`} alt={sh.name}/>
+                      </div>
+                      <div className="reference-sheet-meta">
+                        <strong>{sh.name}</strong>
+                        <small>포함: {sh.sceneIds.join(', ')}</small>
+                        <Button size="sm" kind="ghost" onClick={()=>void window.studio.assets.revealReferenceSheet?.(project.id,sh.id)}><FolderOpen size={12}/> 탐색기에서 열기</Button>
+                      </div>
+                    </div>)}
+                  </div>}
+                  <div className="video-prep-row">
+                    <label>
+                      <span>프롬프트 점검 대상 장면</span>
+                      <select value={activePrepScene?.id||''} onChange={e=>setPrepSceneId(e.target.value)}>
+                        {videoScenes.map(vs=><option key={vs.id} value={vs.id}>{vs.id} · {vs.title}</option>)}
+                      </select>
+                    </label>
+                    {activePrepPrompt&&<Button size="sm" kind="outline" onClick={()=>void copy(activePrepPrompt)}><Copy size={13}/> 참조 프롬프트 복사</Button>}
+                  </div>
+                  {activePrepPrompt&&<pre className="video-prep-prompt-preview">{activePrepPrompt}</pre>}
+                </Card>}
+              </div>:null;
+
+              return <>{sceneCard}{bgmCard}{advancedDebugSection}</>;
             })()}
             <div className="media-layout"><div className="media-list"><div className="subsection-head"><h3>프로젝트 미디어</h3><Tag>{project.assets.length}개 파일</Tag></div>{project.assets.length?<div className="asset-grid">{project.assets.map(a=><button key={a.id} className={`asset-card ${activeAsset===a.id?'selected':''}`} onClick={()=>setActiveAsset(a.id)}><div className="asset-preview"><Photo project={project} asset={a}/></div><div className="asset-info"><span>{a.name}</span><small>{a.kind.toUpperCase()} · {fileSize(a.bytes)}</small></div></button>)}</div>:<Empty title="미디어를 가져오세요" description="위 장면별 「Gemini로 이미지 생성」을 사용하거나, 다운로드한 이미지·영상·음악 파일을 이 프로젝트에 복사해 저장합니다." action={<Button kind="secondary" onClick={()=>void studio.importAssets()}><Upload size={15}/> 파일 선택</Button>}/>}</div>
               <aside className="media-inspector"><div className="subsection-head"><h3>파일 정보</h3></div>{activeMedia?<><div className="inspector-preview"><Photo project={project} asset={activeMedia}/></div><h3 className="inspector-filename">{activeMedia.name}</h3><div className="inspector-props"><div><span>유형</span><b>{activeMedia.kind}</b></div><div><span>파일 크기</span><b>{fileSize(activeMedia.bytes)}</b></div><div><span>연결된 장면</span><b>{project.scenes.find(s=>s.assetId===activeMedia.id||s.referenceImageAssetId===activeMedia.id)?.id||'없음'}</b></div></div>{activeMedia.kind==='audio'&&<audio controls src={mediaUrl(project,activeMedia)} style={{width:'100%'}}/>}<div className="subsection-head"><h3>장면에 연결</h3></div>{activeMedia.kind==='audio'?<p className="muted-text" style={{marginBottom:16}}>오디오 파일은 최종 편집안의 배경음악 선택에서 연결합니다.</p>:<div className="scene-link-list">{project.scenes.map(s=>{const isLinked=s.assetId===activeMedia.id||s.referenceImageAssetId===activeMedia.id;return <button className={`scene-link ${isLinked?'selected':''}`} key={s.id} onClick={()=>void mutate(p=>({...p,referenceSheets:[],scenes:p.scenes.map(scene=>scene.id===s.id?linkSceneMediaAsset(scene,activeMedia,p.assets):scene)}))}><span>{s.id} · {s.title} <small>({s.kind==='video'&&activeMedia.kind==='image'?'기준 이미지':'메인 미디어'})</small></span>{isLinked&&<Check size={15}/>}</button>;})}</div>}<Button kind="outline" onClick={()=>void window.studio.assets.reveal(project.id,activeMedia.id)}><FolderOpen size={15}/> 탐색기에서 보기</Button></>:<p className="inspector-empty">파일을 선택하면 상세 정보와 장면 연결 설정이 나타납니다.</p>}</aside></div>
@@ -1130,6 +1148,36 @@ function App(){
       </footer>
     </div>
     {studio.toast&&<div className={`toast toast-${studio.toast.type}`} role="status"><Info size={17}/><span>{studio.toast.text}</span><button className="icon-btn" onClick={()=>studio.setToast(null)}><X size={16}/></button></div>}
+    {videoFallbackJob&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setVideoFallbackJob(null);}}>
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="video-fallback-title" onClick={e=>e.stopPropagation()}>
+        <div className="modal-head">
+          <div className="modal-head-icon"><Film size={22}/></div>
+          <div>
+            <h2 id="video-fallback-title">현재 대화에서 동영상이 생성되지 않았어요</h2>
+            <p>{videoFallbackJob.sceneId&&<><strong>{videoFallbackJob.sceneId}</strong> 장면 · </>}Gemini가 실제 영상 대신 텍스트로 답했습니다. 기존 대화는 유지되어 있습니다.</p>
+          </div>
+          <IconButton label="안내 닫기" onClick={()=>setVideoFallbackJob(null)}><X size={16}/></IconButton>
+        </div>
+        <div className="modal-form">
+          <div className="inline-notice"><Info size={16}/><span>영상 만들기 메뉴는 새 대화를 열 수 있어 기존 대화 내용과 이미지가 자동으로 넘어가지 않습니다. 아래 순서대로 진행해 주세요.</span></div>
+          <ol className="checklist">
+            <li>아래 <strong>프롬프트 복사</strong>를 누릅니다.</li>
+            <li>이 대화에서 사용할 기준 이미지와 스타일 이미지를 다운로드해 둡니다{videoFallbackImages.length?` (${videoFallbackImages.join(', ')})`:''}.</li>
+            <li>Gemini에서 <strong>+ → 동영상 만들기</strong>를 선택해 새 대화를 연 뒤, 저장해 둔 이미지들을 첨부합니다.</li>
+            <li>복사한 프롬프트를 새 대화에 붙여넣고 전송합니다.</li>
+          </ol>
+          <details className="advanced-details">
+            <summary>전송한 영상 프롬프트 확인</summary>
+            <pre className="video-prep-prompt-preview">{videoFallbackJob.prompt}</pre>
+          </details>
+          {videoFallbackJob.errorMessage&&<p className="setting-note">{videoFallbackJob.errorMessage}</p>}
+          <div className="modal-actions">
+            <Button kind="secondary" onClick={()=>void copy(videoFallbackJob.prompt)}><Copy size={14}/> 프롬프트 복사</Button>
+            <Button onClick={()=>setVideoFallbackJob(null)}>확인</Button>
+          </div>
+        </div>
+      </section>
+    </div>}
   </div>;
 }
 function ArchivedList({onRestore}:{onRestore:(id:string)=>void}){const [all,setAll]=useState<Awaited<ReturnType<typeof window.studio.projects.list>>>([]);useEffect(()=>{void window.studio.projects.list(true).then(p=>setAll(p.filter(x=>x.archived)));},[]);return <div className="project-list">{all.length?all.map(p=><article className="project-row" key={p.id}><div className="row-icon"><Archive size={18}/></div><div className="row-primary"><h3>{p.title}</h3><p>{formatDate(p.updatedAt)} · 보관됨</p></div><Button size="sm" kind="secondary" onClick={()=>onRestore(p.id)}><RotateCcw size={14}/> 복원</Button></article>):<p className="muted-text">보관한 작품이 없어요.</p>}</div>;}

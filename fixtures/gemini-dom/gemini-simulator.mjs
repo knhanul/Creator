@@ -4,7 +4,7 @@
  */
 export function installGeminiSimulator(win, opts = {}) {
   const doc = win.document;
-  const o = { chunkMs: 15, firstDelayMs: 40, thinking: false, noEvidence: false, neverEnable: false, neverFinish: false, rerender: false, pauseMs: 0, ...opts };
+  const o = { chunkMs: 15, firstDelayMs: 40, thinking: false, noEvidence: false, neverEnable: false, neverFinish: false, rerender: false, pauseMs: 0, newChatDelayMs: 0, ...opts };
   const composer = doc.querySelector('rich-textarea [contenteditable]');
   const send = doc.querySelector('button[data-test-id="send-button"], button.send-button:not(.stop)');
   const stop = doc.querySelector('button[data-test-id="stop-button"]');
@@ -13,7 +13,7 @@ export function installGeminiSimulator(win, opts = {}) {
   const text = () => Array.from(composer.querySelectorAll('p')).map(p => p.textContent).join('\n').trim() || composer.textContent.trim();
   const refresh = () => { const has = !!text(); const en = has && !o.neverEnable; send.disabled = !en; send.setAttribute('aria-disabled', String(!en)); composer.classList.toggle('ql-blank', !has); };
   composer.addEventListener('input', refresh);
-  installToolUi(doc, o, state, composer);
+  installToolUi(doc, o, state, composer, win);
   send.addEventListener('click', () => {
     state.clicks++;
     if (send.disabled || o.noEvidence) return;
@@ -67,7 +67,7 @@ export function installGeminiSimulator(win, opts = {}) {
 
 
 /** 입력창 왼쪽 + 메뉴와 도구 칩(동영상/이미지/음악) — 승희님 Gemini UI 모형 */
-function installToolUi(doc, o, state, composer) {
+function installToolUi(doc, o, state, composer, win) {
   const plus = doc.querySelector('[data-test-id="open-tools-button"], .plus-button');
   const inputArea = doc.querySelector('.input-area, .composer-shell');
   if (!plus || !inputArea || !composer) return;
@@ -174,7 +174,9 @@ function installToolUi(doc, o, state, composer) {
     confirm.textContent = o.newChatConfirmLabel || '새 채팅';
     confirm.addEventListener('click', () => {
       state.newChatConfirmClicks++;
-      startNewChat(pendingMode);
+      closeNewChatDialog();
+      if (o.newChatDelayMs) win.setTimeout(() => startNewChat(pendingMode), o.newChatDelayMs);
+      else startNewChat(pendingMode);
     });
     const skip = doc.createElement('label');
     skip.textContent = '다시 묻지 않음';

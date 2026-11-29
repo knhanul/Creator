@@ -333,5 +333,68 @@ await test('1MB 초과 다중 첨부: ATTACHMENT_CHUNK_REQUEST 조각들을 조�
   assert.equal(receivedSubmit.attachments[0].name, 'STYLE_SHEET_01.png');
 });
 
+await test('페이지 다운로드 버튼이 Chrome에 막혀도 추출해 둔 fallbackImageDataUrl로 자동 복구됨', async () => {
+  const bg = background((msg) => {
+    if (msg.type === 'PING_CONTENT') return { ok: true, protocol: 2 };
+    if (msg.type === 'COLLECT_MEDIA') return { ok: true, downloadClicked: true, fallbackImageDataUrl: PNG };
+    return { ok: false };
+  });
+  bg.contentEvent({ ...completeEvent, fallbackImageDataUrl: PNG });
+  const res = await bg.next('RESPONSE_RECEIVED');
+  assert.equal(res.payload.imageDataUrl, PNG);
+  assert.equal(res.sceneId, 'S04');
+});
+
+await test('autoClickDownload=false(readyForUserDownload): 자동 다운로드나 새로고침 대기 없이 즉시 생성 완료 알림(READY_FOR_USER_DOWNLOAD) 전송 후 사용자 다운로드 시 DOWNLOAD_EVENT 전달', async () => {
+  const bg = background(() => ({ ok: true, protocol: 2 }));
+  bg.send({
+    protocolVersion: 1,
+    requestId: 'req-user-dl',
+    jobId: 'job-user-dl',
+    projectId: 'proj-1',
+    sceneId: 'S05',
+    type: 'PROMPT_SUBMIT_REQUEST',
+    timestamp: new Date().toISOString(),
+    payload: {
+      jobId: 'job-user-dl',
+      projectId: 'proj-1',
+      sceneId: 'S05',
+      stage: 'image',
+      prompt: 'Generate image',
+      marker
+    }
+  });
+  await bg.next('PROMPT_SUBMIT_RESULT');
+  bg.toHost.length = 0;
+
+  bg.contentEvent({
+    type: 'GEMINI_EVENT',
+    kind: 'complete',
+    jobId: 'job-user-dl',
+    requestId: 'req-user-dl',
+    projectId: 'proj-1',
+    sceneId: 'S05',
+    stage: 'image',
+    marker,
+    text: '',
+    codeBlocks: [],
+    downloadClicked: false,
+    readyForUserDownload: true,
+    imageUrl: 'https://lh3.googleusercontent.com/gg/s05'
+  });
+  const notify = await bg.next('ERROR');
+  assert.equal(notify.payload.code, 'READY_FOR_USER_DOWNLOAD');
+  assert.equal(notify.payload.needsUser, true);
+  assert.equal(bg.reloads, 0, '탭 새로고침을 전혀 하지 않음');
+
+  // 사용자가 Gemini 화면에서 다운로드 버튼을 눌러 다운로드가 완료되면 DOWNLOAD_EVENT로 즉시 전달됨
+  bg.download('C:\\Users\\me\\Downloads\\Gemini_Generated_Image_s05.png');
+  const dlEvt = await bg.next('DOWNLOAD_EVENT');
+  assert.equal(dlEvt.payload.state, 'complete');
+  assert.equal(dlEvt.payload.downloadPath, 'C:\\Users\\me\\Downloads\\Gemini_Generated_Image_s05.png');
+  assert.equal(dlEvt.payload.jobId, 'job-user-dl');
+  assert.equal(dlEvt.payload.sceneId, 'S05');
+});
+
 console.log(`${checks} download-retry checks passed`);
 process.exit(process.exitCode || 0);

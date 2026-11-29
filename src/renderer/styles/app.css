@@ -674,9 +674,15 @@ body{min-width:1280px;min-height:720px}
 .more-menu > summary { list-style: none; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-text-secondary); cursor: pointer; }
 .more-menu > summary::-webkit-details-marker { display: none; }
 .more-menu > summary:hover, .more-menu[open] > summary { background: var(--color-hover); }
-.more-menu-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 190px; padding: 5px; border-radius: 10px; border: 1px solid var(--color-border); background: var(--color-surface-overlay); box-shadow: 0 10px 28px rgba(15, 23, 42, .14); display: flex; flex-direction: column; }
+.more-menu-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; min-width: 215px; padding: 5px; border-radius: 10px; border: 1px solid var(--color-border); background: var(--color-surface-overlay); box-shadow: 0 10px 28px rgba(15, 23, 42, .14); display: flex; flex-direction: column; }
 .more-menu-list button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--color-text); font-size: 12px; text-align: left; white-space: nowrap; }
 .more-menu-list button:hover:not(:disabled) { background: var(--color-hover); }
+.more-menu-list button.menu-danger { color: var(--color-danger, #dc2626); }
+.more-menu-divider { width: 100%; border: 0; border-top: 1px solid var(--color-divider, var(--color-border)); margin: 4px 0; }
+.scene-image-gen-guide.is-compact { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 11px; border-radius: 8px; margin-top: 4px; }
+.scene-image-gen-guide.is-compact > svg { margin-top: 0; }
+.scene-image-gen-guide.is-compact .guide-compact-text { flex: 1; min-width: 180px; font-size: 11.5px; font-weight: 600; color: var(--color-text); }
+.scene-image-gen-guide.is-compact .scene-image-gen-recovery { margin-top: 0; gap: 5px; }
 .scene-image-gen-guide .guide-cause { display: block; margin-top: 3px; color: var(--color-text-muted); font-size: 10.5px; line-height: 1.45; }
 
 .brief-source-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0}
@@ -740,21 +746,29 @@ body{min-width:1280px;min-height:720px}
 .media-batch-steps li.kind-video,.media-batch-steps li.kind-music{background:var(--color-hover);color:var(--color-text-secondary)}
 .media-batch-steps li+li::before{content:'→ ';color:var(--color-text-muted);font-weight:400}
 
-/* ── 이미지→동영상 2단계 제작 자동화 · 수동 복구 · 공통 시각 참조 시트 UI ── */
-.media-workflow-bar{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin:0;padding:0;list-style:none}
-.media-workflow-bar .wf-step{padding:7px 10px;border-radius:8px;border:1px solid var(--color-border);background:var(--color-surface);color:var(--color-text-muted);font-size:11px;font-weight:650;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.media-workflow-bar .wf-step.is-done{border-color:var(--color-success);background:var(--color-success-soft);color:var(--color-success)}
-.media-workflow-bar .wf-step.is-current{border-color:var(--color-primary);background:var(--color-primary-soft);color:var(--color-primary);font-weight:750}
+/* ── 이미지→동영상 2단계 제작 자동화 · 고정 순서 목록 · 단순화된 장면 카드 UI ── */
+.media-batch-title-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.media-flow-hint{font-size:11.5px;color:var(--color-text-muted);font-weight:600}
+.media-summary-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
+.media-batch-steps li{display:inline-flex;align-items:center;gap:4px}
+.media-batch-steps li.is-done{background:var(--color-success-soft);color:var(--color-success);border:1px solid var(--color-success)}
+.media-batch-steps li.is-current{background:var(--color-primary);color:var(--color-text-on-primary);box-shadow:0 0 0 2px var(--color-primary-soft)}
 
 .scene-image-gen-row.is-drag-over{border-color:var(--color-primary);background:var(--color-primary-soft);box-shadow:0 0 0 2px var(--color-primary)}
 .scene-dual-thumbs{display:flex;gap:6px;flex:0 0 auto}
 .scene-thumb-box{position:relative;width:86px;height:68px;border-radius:8px;overflow:hidden;border:1px solid var(--color-border);background:var(--color-hover);cursor:pointer}
+.scene-thumb-box.is-attached,.scene-image-gen-thumb.is-attached{border-color:var(--color-success)}
 .scene-thumb-box .media-placeholder{min-height:0;font-size:9px;gap:3px}
 .scene-thumb-box .thumb-badge{position:absolute;left:4px;bottom:4px;padding:1px 5px;border-radius:4px;background:rgba(15,23,42,.72);color:#fff;font-size:9px;font-weight:650}
 
-.scene-quick-import-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px}
-.scene-quick-import-row .btn-sm{height:25px;padding:0 8px;font-size:10.5px}
-.drop-hint-inline{font-size:10.5px;color:var(--color-text-muted)}
+.scene-attached-bar{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin-top:3px;font-size:11px;color:var(--color-text-secondary)}
+.scene-attached-bar .attached-slot{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.scene-attached-bar .btn-sm{height:24px;padding:0 7px;font-size:10.5px}
+
+.advanced-video-prep-wrap{display:flex;flex-direction:column;gap:8px;margin-bottom:8px}
+.advanced-video-prep-toggle{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:7px;border:1px dashed var(--color-border-strong);background:transparent;color:var(--color-text-muted);font-size:11px}
+.advanced-video-prep-toggle:hover{background:var(--color-hover);color:var(--color-text)}
+.style-ref-card.is-debug{border-style:dashed}
 
 .scene-guide-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
 .scene-guide-title-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}

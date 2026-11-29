@@ -72,7 +72,7 @@ test('효과 다시 채우기(자막 줄 유지)',()=>{const r=withSceneEffects(
 test('스토리보드 프롬프트에 효과 설계 요청',()=>{const t=makeAIPrompt(p1,'storyboard');assert.ok(t.includes('creator.storyboard.v2')&&t.includes('focus_in')&&t.includes('captions'));});
 
 // ── 미디어 한 번에 만들기: 이미지(기준 이미지 포함) 먼저 → 동영상 맨 뒤 → 배경음악 ──
-const {planMediaBatch,orderScenesByMediaBatch,describeBatch}=loadTS(join(root,'src/shared/media-batch.ts'));
+const {planMediaBatch,orderScenesByMediaBatch,describeBatch,buildFixedMediaDisplayOrder,summarizeMediaCounts,getFixedScenesForDisplay}=loadTS(join(root,'src/shared/media-batch.ts'));
 const mb=applyAIResponse(pv2,'prompt',JSON.stringify({schema:'creator.prompts.v1',items:pv2.scenes.map(s=>({sceneId:s.id,imagePrompt:'img '+s.id,videoPrompt:s.kind==='video'?'vid '+s.id:'',negativePrompt:''})),bgmPrompt:'soft piano'}));
 test('계획: 장면 순서와 상관없이 이미지·기준 이미지 먼저, 동영상은 맨 뒤, 배경음악 마지막',()=>{
   const plan=planMediaBatch(mb);
@@ -95,6 +95,46 @@ test('계획: 동영상이 연결된 장면·오디오가 있으면 배경음악
   q.scenes[1].assetId='v2';
   assert.deepEqual(planMediaBatch(q).map(x=>x.kind),['image','image']);
   assert.ok(!planMediaBatch(mb,{music:false}).some(x=>x.kind==='music'));
+});
+test('화면 표시용 목록(S01~S07)은 완료 여부와 상관없이 고정 순서를 유지하고 실행 대기열만 완료 항목을 건너뜀',()=>{
+  const q=structuredClone(mb);
+  q.scenes=['S01','S02','S03','S04','S05','S06','S07'].map(id=>{
+    const isVid=id==='S03'||id==='S07';
+    return {id,title:id,narration:id,visualSummary:id,kind:isVid?'video':'image',durationSec:5,imagePrompt:'img '+id,videoPrompt:isVid?'vid '+id:'',negativePrompt:'',status:'pending',assetId:null,referenceImageAssetId:null};
+  });
+  q.bgmPrompt='soft bgm';
+  q.assets=[];
+  const expectedFixed=[
+    'S01 이미지','S02 이미지','S03 기준 이미지','S04 이미지','S05 이미지','S06 이미지','S07 기준 이미지',
+    'S03 동영상','S07 동영상','배경음악'
+  ];
+  assert.deepEqual(buildFixedMediaDisplayOrder(q).map(x=>x.label),expectedFixed);
+  assert.deepEqual(getFixedScenesForDisplay(q).map(s=>s.id),['S01','S02','S03','S04','S05','S06','S07']);
+
+  // S01 이미지, S03 기준 이미지 완료 후에도 표시 목록과 장면 순서는 전혀 바뀌지 않음
+  q.assets=[
+    {id:'a1',kind:'image',name:'S01_image.png',relativePath:'a1',bytes:1,importedAt:''},
+    {id:'r3',kind:'image',name:'S03_image.png',relativePath:'r3',bytes:1,importedAt:''}
+  ];
+  q.scenes[0].assetId='a1';
+  q.scenes[2].assetId='r3';
+  q.scenes[2].referenceImageAssetId='r3';
+
+  const fixedAfter=buildFixedMediaDisplayOrder(q);
+  assert.deepEqual(fixedAfter.map(x=>x.label),expectedFixed);
+  assert.equal(fixedAfter[0].completed,true);
+  assert.equal(fixedAfter[2].completed,true);
+  assert.equal(fixedAfter[1].completed,false);
+  assert.deepEqual(getFixedScenesForDisplay(q).map(s=>s.id),['S01','S02','S03','S04','S05','S06','S07']);
+
+  // 실행용 대기열은 완료된 S01 이미지와 S03 기준 이미지를 건너뛰고 남은 항목만 순서대로 반환
+  assert.deepEqual(planMediaBatch(q).map(x=>x.label),[
+    'S02 이미지','S04 이미지','S05 이미지','S06 이미지','S07 기준 이미지',
+    'S03 동영상','S07 동영상','배경음악'
+  ]);
+
+  const counts=summarizeMediaCounts(q);
+  assert.deepEqual(counts,{imageDone:1,imageTotal:5,referenceDone:1,referenceTotal:2,videoDone:0,videoTotal:2,musicDone:0,musicTotal:1});
 });
 
 // ── 다시 생성하면 뒤 단계 초기화 (미디어 파일은 보관함에 남김) ──

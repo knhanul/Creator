@@ -17,14 +17,62 @@ const IDLE:MediaBatchState={status:'idle',phase:'IMAGE_PASS',projectId:null,curr
 const TERMINAL=new Set(['completed','failed','cancelled']);
 const stepKey=(s:MediaBatchStep)=>`${s.kind}:${s.sceneId||''}`;
 
-/** 작업 하나가 끝날 때까지 기다린다 (이벤트 + 4초마다 목록 확인). 사용자 확인이 필요하면 그 상태로 돌려준다 */
-function waitJob(jobId:string):Promise<GeminiJobRecord>{
+/**
+ * 작업 하나가 끝날 때까지 기다린다 (이벤트 + 2.5초마다 목록 확인).
+ * - READY_FOR_USER_DOWNLOAD(Gemini 생성 완료 · 사용자 다운로드 대기) 상태일 때는 멈추지 않고
+ *   사용자가 Gemini에서 다운로드 버튼을 눌러 자동 연결(completed + applied)되거나 수동 연결될 때까지 대기한다.
+ */
+function waitJob(
+  jobId:string,
+  opts?:{
+    onUserDownloadReady?:(j:GeminiJobRecord)=>void;
+    isStopRequested?:()=>boolean;
+    isStepAlreadyLinked?:()=>Promise<boolean>;
+  }
+):Promise<GeminiJobRecord>{
   return new Promise(resolve=>{
     let finished=false;
+    let notifiedReady=false;
     const done=(j:GeminiJobRecord)=>{if(finished)return;finished=true;off();clearInterval(timer);resolve(j);};
-    const check=(j:GeminiJobRecord)=>{if(j.jobId===jobId&&(TERMINAL.has(j.state)||j.state==='needs_confirmation'))done(j);};
+    const check=(j:GeminiJobRecord)=>{
+      if(j.jobId!==jobId)return;
+      if(TERMINAL.has(j.state)){done(j);return;}
+      if(j.state==='needs_confirmation'){
+        if(j.errorCode==='READY_FOR_USER_DOWNLOAD'){
+          if(!notifiedReady){
+            notifiedReady=true;
+            opts?.onUserDownloadReady?.(j);
+          }
+          if(opts?.isStopRequested?.()){
+            done(j);
+          }
+          return;
+        }
+        done(j);
+      }
+    };
     const off=window.studio.gemini.onJobUpdate(check);
-    const timer=setInterval(()=>{void window.studio.gemini.jobs.list().then(list=>{const j=list.find(x=>x.jobId===jobId);if(j)check(j);}).catch(()=>{});},4000);
+    const timer=setInterval(()=>{
+      void (async()=>{
+        if(opts?.isStopRequested?.()){
+          const list=await window.studio.gemini.jobs.list().catch(()=>[]);
+          const j=list.find(x=>x.jobId===jobId);
+          if(j)done(j);
+          return;
+        }
+        if(notifiedReady&&opts?.isStepAlreadyLinked){
+          const linked=await opts.isStepAlreadyLinked().catch(()=>false);
+          if(linked){
+            const list=await window.studio.gemini.jobs.list().catch(()=>[]);
+            const j=list.find(x=>x.jobId===jobId);
+            if(j){done({...j,state:'completed',outcome:'applied'});return;}
+          }
+        }
+        const list=await window.studio.gemini.jobs.list().catch(()=>[]);
+        const j=list.find(x=>x.jobId===jobId);
+        if(j)check(j);
+      })();
+    },2500);
   });
 }
 
@@ -142,7 +190,20 @@ export function useMediaBatch(opts:{reload:(id:string)=>Promise<unknown>,flash:(
           pause(`${step.label}: ${r.message||'시작하지 못했어요.'}`,'needs_user',currentPhase);
           return;
         }
-        const job=await waitJob(r.job.jobId);
+        const job=await waitJob(r.job.jobId,{
+          onUserDownloadReady:()=>{
+            setState(s=>({
+              ...s,
+              message:`✨ ${step.label} 생성 완료! Gemini 화면에서 다운로드 버튼을 누르면 자동 연결 후 다음 순서로 넘어갑니다.`
+            }));
+          },
+          isStopRequested:()=>stopRef.current,
+          isStepAlreadyLinked:async()=>{
+            const latestProj=await window.studio.projects.read(projectId);
+            const remain=planMediaBatch(latestProj,o);
+            return !remain.some(st=>stepKey(st)===stepKey(step));
+          }
+        });
         if(job.state==='needs_confirmation'){
           const generatedNote=job.mediaGeneratedOnGemini?' (생성됨 · 파일 수집 필요)':'';
           pause(`${step.label}${generatedNote}: ${job.errorMessage||'Gemini 화면에서 확인이 필요해요.'} 아래 장면 카드에서 복구한 뒤 「이어서 만들기」를 눌러 주세요.`.trim(),'needs_user',currentPhase);

@@ -9,7 +9,7 @@ const PROTOCOL_VERSION = 1;
 /** 자동화 프로토콜 수준 — 이 파일 자체에 박혀 있으므로 서비스 워커가 실제로 새 코드로 돌고 있는지 앱이 확인할 수 있음 */
 const AUTOMATION_PROTOCOL = 2;
 /** 이 서비스 워커 코드 자체의 빌드 표식 (manifest 버전과 별개: Chrome이 서비스 워커를 이전 코드로 돌리는지 구분) */
-const BG_BUILD = '0.2.11';
+const BG_BUILD = '0.2.13';
 const SW_FILE = 'gomo-sw.js';
 const SW_STARTED_AT = new Date().toISOString();
 function selfInfo() {
@@ -22,13 +22,13 @@ console.info(`GOMO background protocol ${AUTOMATION_PROTOCOL} build ${BG_BUILD} 
 const CONTENT_FILES = ['gemini-selectors.js', 'gemini-dom.js', 'content.js'];
 const RESULT_STORE_KEY = 'gomoRecentResults';
 const RESULT_KEEP = 5;
-const DEFAULT_DOWNLOAD_WAIT_MS = 20000;
-/** 다운로드 버튼을 눌렀는데 이 시간 안에 Chrome 다운로드 항목이 생기지 않으면 Gemini 페이지가 오래된 것으로 보고 새로고침 후 한 번 더 받음 */
-const DEFAULT_DOWNLOAD_START_MS = 8000;
+const DEFAULT_DOWNLOAD_WAIT_MS = 45000;
+/** 다운로드 버튼을 눌렀는데 이 시간 안에 Chrome 다운로드 항목이 생기지 않으면 Gemini 페이지가 오래된 것으로 보고 새로고침 후 한 번 더 받음 (고해상도 PNG 워터마크 합성 대기 시간을 고려해 15초) */
+const DEFAULT_DOWNLOAD_START_MS = 15000;
 /** 새로고침 뒤 Gemini 탭과 content script가 준비될 때까지 기다리는 최대 시간 */
 const DEFAULT_RELOAD_READY_MS = 30000;
 /** 새로고침 뒤 대화에서 같은 생성 파일을 다시 찾는 최대 시간 */
-const DEFAULT_RECOLLECT_MS = 20000;
+const DEFAULT_RECOLLECT_MS = 25000;
 const msSetting = (name, def) => (typeof globalThis[name] === 'number' ? globalThis[name] : def);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MANUAL_IMPORT_GUIDE = 'Gemini에서 이미지가 생성되었습니다. 다운로드 버튼을 눌러 파일을 받은 뒤, 창작실의 ‘미디어 가져오기’로 추가하고 해당 장면에 연결해 주세요.';
@@ -39,6 +39,8 @@ let reconnectAttempts = 0;
 const MAX_RECONNECT = 3;
 /** 현재 진행 중인 미디어(이미지·동영상·음악) 생성 작업 메타데이터 (chrome.downloads 매칭용) */
 let activeImageJob = null;
+/** 최근 제출된 미디어 작업 이력 (뒤늦게 완료되는 다운로드 매칭용) */
+const recentSubmittedJobs = [];
 /** 최근 완료/중단된 이미지 다운로드 캐시 (클릭 직후 이벤트가 complete 메시지보다 먼저 도착하는 경합 대비) */
 const recentImageDownloads = [];
 /** 다운로드 완료를 기다리는 대기자 */
@@ -266,7 +268,9 @@ async function handleSubmit(msg) {
   }
 
   if (MEDIA_STAGES.has(msg.payload?.stage)) {
-    activeImageJob = { ...base, stage: msg.payload.stage, marker: msg.payload?.marker, tabId: tab.id, submittedAt: Date.now() };
+    activeImageJob = { ...base, stage: msg.payload.stage, marker: msg.payload?.marker, tabId: tab.id, submittedAt: Date.now(), downloadCompleted: false };
+    recentSubmittedJobs.unshift(activeImageJob);
+    if (recentSubmittedJobs.length > 8) recentSubmittedJobs.length = 8;
   }
   const r = await deliver(tab.id, {
     type: 'SUBMIT_PROMPT', protocol: AUTOMATION_PROTOCOL, prompt: msg.payload?.prompt, marker: msg.payload?.marker,
@@ -388,18 +392,62 @@ async function tryFetchImageAsDataUrl(imageUrl) {
   }
 }
 
+/** 우리나라 시간(KST, UTC+9) 기준 YYYYMMDD_HHmmss 타임스탬프 생성 */
+function formatKoreaTimestamp(date = new Date()) {
+  const kstMs = date.getTime() + 9 * 60 * 60 * 1000;
+  const d = new Date(kstMs);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}_${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+}
+
+/** 확장 프로그램의 downloads 권한을 이용해 미디어(dataUrl 또는 http URL)를 우리나라 시간 파일명으로 다운로드 폴더에 직접 저장 */
+async function triggerDirectDownload(urlOrDataUrl, stage, jobMeta, timeoutMs = 15000) {
+  if (!urlOrDataUrl || !chrome.downloads || typeof chrome.downloads.download !== 'function') return null;
+  const ext = stage === 'video' ? 'mp4' : stage === 'music' ? 'mp3' : 'png';
+  const scenePart = jobMeta && jobMeta.sceneId ? `${jobMeta.sceneId}_` : '';
+  const filename = `Gemini_Generated_${scenePart}${formatKoreaTimestamp()}.${ext}`;
+  const startAt = Date.now();
+  return new Promise((resolve) => {
+    const waitPromise = waitForImageDownload({ ...jobMeta, stage, minTime: startAt - 1000 }, timeoutMs, 0);
+    try {
+      chrome.downloads.download(
+        { url: urlOrDataUrl, filename, conflictAction: 'uniquify', saveAs: false },
+        (downloadId) => {
+          if (chrome.runtime.lastError || !downloadId) {
+            resolve(null);
+            return;
+          }
+          waitPromise.then((res) => resolve(res && res.ok ? res : null)).catch(() => resolve(null));
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 /** 다운로드 항목이 요청된 Gemini 미디어(image/video/music) 다운로드인지 판별 (.crdownload 제외) */
 function isLikelyImageDownload(item, minTimeMs, stage = 'image') {
   if (!item) return false;
-  if (item.startTime) {
-    const started = Date.parse(item.startTime);
-    if (Number.isFinite(started) && started < minTimeMs - 3000) return false;
-  }
   const mime = String(item.mime || '').toLowerCase();
   const filename = String(item.filename || '').toLowerCase();
   if (/\.(crdownload|part|tmp)$/i.test(filename)) return false;
   const url = String(item.url || item.finalUrl || '').toLowerCase();
-  const fromGemini = url.includes('googleusercontent.com') || url.includes('ggpht.com') || url.includes('gemini.google.com') || url.startsWith('blob:');
+  const fromGemini =
+    url.includes('googleusercontent.com') ||
+    url.includes('ggpht.com') ||
+    url.includes('gemini.google.com') ||
+    url.startsWith('blob:') ||
+    url.startsWith('data:') ||
+    /gemini_generated/i.test(filename);
+  if (item.startTime) {
+    const started = Date.parse(item.startTime);
+    // 서버/브라우저 타임존 오차가 있더라도 방금 발생한 Gemini 미디어 다운로드는 허용하되, 24시간 이상 오래된 항목만 차단
+    if (Number.isFinite(started)) {
+      const cutoff = fromGemini ? (minTimeMs - 14 * 60 * 60 * 1000) : (minTimeMs - 5000);
+      if (started < cutoff) return false;
+    }
+  }
   if (stage === 'video') {
     if (mime.startsWith('video/')) return true;
     if (/\.(mp4|webm|mov|m4v|mkv)$/i.test(filename)) return true;
@@ -536,8 +584,24 @@ async function finishMediaResult(base, stage, msg, tabId, opts = {}) {
     imageDataUrl: msg.imageDataUrl, mediaDataUrl: msg.mediaDataUrl, mimeType: msg.mimeType, downloadPath: msg.downloadPath,
     imageUrl: msg.imageUrl, mediaUrl: msg.mediaUrl
   };
+  let fallbackImageDataUrl = msg.fallbackImageDataUrl || null;
+  let fallbackMediaDataUrl = msg.fallbackMediaDataUrl || null;
   let failCode = null;
   let reloaded = !!opts.reloaded;
+
+  // 자동 다운로드 대기 없이 생성 완료 즉시 사용자에게 다운로드 알림을 보내고, 사용자가 다운로드 클릭 시 DOWNLOAD_EVENT로 자동 연결
+  if (!hasMediaData(out) && msg.readyForUserDownload) {
+    const labelKo = stage === 'video' ? '동영상' : stage === 'music' ? '배경음악' : '이미지';
+    sendToHost(envelope('ERROR', base, {
+      code: 'READY_FOR_USER_DOWNLOAD',
+      message: `Gemini에서 ${labelKo} 생성이 완료되었습니다! Gemini 화면에서 다운로드 버튼을 누르면 자동으로 연결됩니다.`,
+      recoverable: true,
+      needsUser: true,
+      jobId: base.jobId,
+      partialText: msg.text || ''
+    }));
+    return false;
+  }
 
   if (!hasMediaData(out) && msg.downloadClicked) {
     const waitMs = msSetting('__GOMO_DOWNLOAD_TIMEOUT_MS', DEFAULT_DOWNLOAD_WAIT_MS);
@@ -554,6 +618,8 @@ async function finishMediaResult(base, stage, msg, tabId, opts = {}) {
         if (again.mimeType) out.mimeType = again.mimeType;
         if (again.imageDataUrl) out.imageDataUrl = again.imageDataUrl;
         if (again.mediaDataUrl) out.mediaDataUrl = again.mediaDataUrl;
+        if (again.fallbackImageDataUrl) fallbackImageDataUrl = again.fallbackImageDataUrl;
+        if (again.fallbackMediaDataUrl) fallbackMediaDataUrl = again.fallbackMediaDataUrl;
         if (!hasMediaData(out) && again.downloadClicked) {
           dl = await waitForImageDownload({ ...base, stage, minTime: retryStart }, waitMs, 0);
         } else if (!hasMediaData(out)) {
@@ -571,10 +637,45 @@ async function finishMediaResult(base, stage, msg, tabId, opts = {}) {
     }
   }
 
-  // 이미지 주소 직접 받기(서비스 워커 fetch) — 권한상 되지 않을 수 있는 마지막 보조 수단
+  // 페이지의 다운로드 버튼 클릭이 Chrome 다중 다운로드 차단 등으로 동작하지 않았을 때:
+  // 1) 이미 content script에서 추출해 둔 fallbackImageDataUrl / fallbackMediaDataUrl이 있으면 확장의 chrome.downloads.download로 직접 다운로드하거나 바로 반영
+  if (!hasMediaData(out) && (fallbackImageDataUrl || fallbackMediaDataUrl)) {
+    const candidateDataUrl = stage === 'image' ? fallbackImageDataUrl : fallbackMediaDataUrl;
+    if (candidateDataUrl) {
+      const direct = await triggerDirectDownload(candidateDataUrl, stage, base, 12000);
+      if (direct && direct.downloadPath) {
+        out.downloadPath = direct.downloadPath;
+        if (direct.mimeType) out.mimeType = direct.mimeType;
+        failCode = null;
+      } else if (stage === 'image') {
+        out.imageDataUrl = candidateDataUrl;
+        failCode = null;
+      } else {
+        out.mediaDataUrl = candidateDataUrl;
+        failCode = null;
+      }
+    }
+  }
+
+  // 2) 이미지 주소 직접 받기(서비스 워커 fetch + chrome.downloads.download 보조 수단)
   if (stage === 'image' && !hasMediaData(out) && out.imageUrl) {
     const fetched = await tryFetchImageAsDataUrl(out.imageUrl);
-    if (fetched) { out.imageDataUrl = fetched.dataUrl; out.mimeType = fetched.mimeType; failCode = null; }
+    if (fetched) {
+      const direct = await triggerDirectDownload(fetched.dataUrl, stage, base, 12000);
+      if (direct && direct.downloadPath) {
+        out.downloadPath = direct.downloadPath;
+        out.mimeType = direct.mimeType || fetched.mimeType;
+      } else {
+        out.imageDataUrl = fetched.dataUrl;
+        out.mimeType = fetched.mimeType;
+      }
+      failCode = null;
+    }
+  }
+
+  if (hasMediaData(out)) {
+    const matchedJob = recentSubmittedJobs.find((j) => j.jobId === base.jobId);
+    if (matchedJob) matchedJob.downloadCompleted = true;
   }
 
   if (!hasMediaData(out)) {

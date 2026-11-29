@@ -9,7 +9,8 @@
 
   /** 자동화 프로토콜 수준 (gomo-sw.js·앱과 같아야 함) */
   const CONTENT_PROTOCOL = 2;
-  const dom = window.GomoGeminiDom.createGeminiDom({ doc: document, win: window });
+  // 자동 다운로드 시도를 하지 않고 생성 완료 즉시 사용자에게 다운로드 알림을 보내 사용자가 클릭 시 자동 연결되도록 함
+  const dom = window.GomoGeminiDom.createGeminiDom({ doc: document, win: window, autoClickDownload: false });
   let active = null; // { jobId, requestId, projectId }
 
   const ids = (m) => ({ jobId: m.jobId, requestId: m.requestId, projectId: m.projectId, ...(m.sceneId ? { sceneId: m.sceneId } : {}), ...(m.stage ? { stage: m.stage } : {}), ...(m.marker ? { marker: m.marker } : {}) });
@@ -73,6 +74,7 @@
             ...(out.imageMethod ? { imageMethod: out.imageMethod } : {}),
             ...(out.mediaMethod ? { mediaMethod: out.mediaMethod } : {}),
             ...(out.downloadClicked ? { downloadClicked: true, downloadButtonSelector: out.downloadButtonSelector } : {}),
+            ...(out.readyForUserDownload ? { readyForUserDownload: true } : {}),
             ...(out.downloadButtonMissing ? { downloadButtonMissing: true } : {})
           });
         } else {

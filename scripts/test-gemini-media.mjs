@@ -410,10 +410,11 @@ await test('5. Extension DOM watchVideo & watchMusic: 다운로드 버튼 클릭
   const winV = domV.window;
   winV.eval(selectorsSrc);
   winV.eval(domSrc);
-  installGeminiSimulator(winV, { intro: '', chunkMs: 10, firstDelayMs: 20 });
+  const simV = installGeminiSimulator(winV, { intro: '', chunkMs: 10, firstDelayMs: 20 });
   const gV = winV.GomoGeminiDom.createGeminiDom({ doc: winV.document, win: winV, timing: FAST });
   let vidDlClicks = 0;
-  const subV = await gV.submit({ prompt: 'Generate video', marker: makeRequestMarker('aaaaaaaa-1111-2222-3333-444444444444') });
+  const subV = await gV.submit({ prompt: 'Generate video', stage: 'video', marker: makeRequestMarker('aaaaaaaa-1111-2222-3333-444444444444') });
+  assert.equal(simV.plusClicks, 0, '동영상 요청에서 새 채팅을 여는 도구 메뉴를 누르지 않음');
   winV.setTimeout(() => {
     const responses = winV.document.querySelectorAll('model-response');
     const latest = responses[responses.length - 1];
@@ -431,6 +432,20 @@ await test('5. Extension DOM watchVideo & watchMusic: 다운로드 버튼 클릭
   assert.equal(outV.ok, true);
   assert.equal(outV.downloadClicked, true);
   assert.equal(vidDlClicks, 1);
+
+  // 5-A2) 현재 대화에서 텍스트로만 응답 → NO_VIDEO_GENERATED로 사용자에게 안내
+  const domText = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://gemini.google.com/app' });
+  const winText = domText.window;
+  winText.eval(selectorsSrc);
+  winText.eval(domSrc);
+  installGeminiSimulator(winText, { intro: '현재 대화에서는 동영상을 생성할 수 없습니다.', chunkMs: 10, firstDelayMs: 20 });
+  const gText = winText.GomoGeminiDom.createGeminiDom({ doc: winText.document, win: winText, timing: FAST });
+  const subText = await gText.submit({ prompt: 'Generate video', stage: 'video', marker: makeRequestMarker('cccccccc-1111-2222-3333-444444444444') });
+  const outText = await gText.watchVideo(subText.ctx);
+  assert.equal(outText.ok, false);
+  assert.equal(outText.errorCode, 'NO_VIDEO_GENERATED');
+  assert.equal(outText.needsUser, true);
+  assert.match(outText.partialText, /현재 대화에서는 동영상을 생성할 수 없습니다/);
 
   // 5-B) 배경음악 미생성(텍스트만 응답) → NO_MUSIC_GENERATED
   const domM = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://gemini.google.com/app' });

@@ -268,6 +268,7 @@ export class GeminiJobQueue {
     if (partialText) job.resultText = partialText;
     // 이미지/미디어가 Gemini 화면에 생성되었으나 파일 수집/다운로드만 실패한 상태를 구분
     const COLLECTION_ONLY_ERRORS = new Set([
+      'READY_FOR_USER_DOWNLOAD',
       'IMAGE_DETECT_FAILED',
       'IMAGE_NOT_DETECTED',
       'DOWNLOAD_BUTTON_NOT_FOUND',

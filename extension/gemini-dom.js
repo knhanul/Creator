@@ -17,6 +17,7 @@
     sendEnableWaitMs: 4000,     // 입력 후 전송 버튼 활성화 대기
     sendConfirmTimeoutMs: 8000, // 클릭 후 "전송됨" 증거 대기
     toolModeWaitMs: 4000,       // + 메뉴 열림·도구 칩 전환 대기
+    newChatWaitMs: 12000,       // 새 대화 확인 후 화면 전환 대기
     firstResponseTimeoutMs: 120000, // 응답 블록이 나타나기까지
     stableMs: 2500,             // 텍스트 변화 없음 유지 시간
     noImageIdleMs: 12000,       // 이미지 응답 생성 종료 후 이미지/텍스트가 모두 없을 때 대기 상한
@@ -31,6 +32,7 @@
     const cfg = opts.selectors || root.GOMO_GEMINI_SELECTORS;
     const SEL = cfg.SELECTORS;
     const timing = Object.assign({}, DEFAULT_TIMING, opts.timing || {});
+    const autoClickDownload = opts.autoClickDownload !== false;
     const now = opts.now || (() => Date.now());
     const sleep = (ms) => new Promise((r) => win.setTimeout(r, ms));
 
@@ -300,7 +302,7 @@
 
     async function waitFor(fn, timeoutMs) {
       const start = now();
-      for (;;) {
+      for (; ;) {
         const v = fn();
         if (v) return v;
         if (now() - start >= timeoutMs) return null;
@@ -446,14 +448,17 @@
       return null;
     }
 
+    const OVERLAY_CONTAINER_SEL = '.cdk-overlay-pane, [role="menu"], [role="listbox"], mat-bottom-sheet-container, toolbox-drawer, .gemini-tools-panel, .custom-popup';
+
     function isInSidebar(el) {
       if (!el) return true;
-      return !!closestDeep(el, 'nav, aside, bard-sidenav, [role="navigation"], mat-sidenav, [data-test-id*="sidebar"], [data-test-id*="conversation"], .conversation-list, .sidenav, .sidebar');
+      if (closestDeep(el, OVERLAY_CONTAINER_SEL)) return false;
+      return !!closestDeep(el, 'nav, aside, bard-sidenav, [role="navigation"], mat-sidenav, [data-test-id*="sidebar"], [data-test-id="conversation"], .conversation-list, .sidenav, .sidebar');
     }
 
     /** 대화(질문·답변) 안의 요소: 답변 아래 공유·내보내기·더보기·복사 버튼 등. 입력창 도구 버튼이 아님 */
-    const CONVERSATION_SEL = 'model-response, user-query, #chat-history, message-actions, .response-container, response-container, infinite-scroller, [data-test-id*="conversation"]';
-    function isInConversation(el) { return !!(el && closestDeep(el, CONVERSATION_SEL)); }
+    const CONVERSATION_SEL = 'model-response, user-query, #chat-history, message-actions, .response-container, response-container';
+    function isInConversation(el) { return !!(el && !closestDeep(el, OVERLAY_CONTAINER_SEL) && closestDeep(el, CONVERSATION_SEL)); }
     /** 이 요소 안에 대화가 들어 있나 (입력 영역을 찾으며 위로 올라갈 때 여기서 멈춤) */
     function containsConversation(el) {
       try { return !!(el && el.querySelector && el.querySelector(CONVERSATION_SEL)); } catch { return false; }
@@ -463,8 +468,9 @@
 
     function isExcludedFromToolMenu(el) {
       if (!el) return true;
+      if (closestDeep(el, OVERLAY_CONTAINER_SEL)) return false;
       if (isInSidebar(el)) return true;
-      return !!closestDeep(el, 'model-response, user-query, #chat-history, bard-sidenav, [data-test-id*="conversation"]');
+      return !!closestDeep(el, 'model-response, user-query, #chat-history, bard-sidenav');
     }
 
     /** mat-icon 리가처("videocam", "movie")가 textContent에 섞이지 않도록 순수 라벨만 추출 */
@@ -557,14 +563,15 @@
     function detectChipMode(el) {
       if (!el) return null;
       if (closestDeep(el, '[role="menu"], .cdk-overlay-pane, mat-menu, [contenteditable="true"], rich-textarea, [role="dialog"]')) return null;
-      const parts = labelCandidates(el, 40);
-      for (const t of parts) {
+      const parts = labelCandidates(el, 60);
+      for (const raw of parts) {
+        const t = normalize(raw.replace(/[×x✕✖]|(\b(닫기|제거|삭제|해제|취소|close|remove|dismiss|clear)\b)/gi, ' '));
         if (/^(동영상|video)$/i.test(t)) return 'video';
         if (/^(이미지|image)$/i.test(t)) return 'image';
         if (/^(음악|music)$/i.test(t)) return 'music';
       }
-      const all = parts.join(' ');
-      if (!all || /(만들기|생성|업로드|create|노트북|notebook)/i.test(all)) return null;
+      const all = normalize(parts.join(' ').replace(/[×x✕✖]|(\b(닫기|제거|삭제|해제|close|remove|dismiss|clear)\b)/gi, ' '));
+      if (!all || /(만들기|생성|업로드|create|노트북|notebook|설명하세요|describe)/i.test(all)) return null;
       if (/(^|\s)(동영상|video)(\s|$)/i.test(all)) return 'video';
       if (/(^|\s)(이미지|image)(\s|$)/i.test(all)) return 'image';
       if (/(^|\s)(음악|music)(\s|$)/i.test(all)) return 'music';
@@ -629,41 +636,89 @@
       return null;
     }
 
-    function findToolMenuButton(area) {
-      if (!area) return null;
-      const hit = findDeep('toolMenuButton', area, (el) => isComposerToolButton(el, area));
-      if (hit) return hit;
-      let found = null;
-      walkElementsDeep(area, (el) => {
-        if (found || (el.tagName || '').toLowerCase() !== 'button') return;
+    function findAllToolMenuButtons(area) {
+      const scope = expandComposerScope(area) || area;
+      if (!scope) return [];
+      const seen = new Set();
+      const out = [];
+      const add = (el, selector, index) => {
+        if (!el || seen.has(el)) return;
         if (!isVisible(el) && !isMenuItemDisplayed(el)) return;
-        if (!isComposerToolButton(el, area)) return;
+        if (!isComposerToolButton(el, scope)) return;
+        seen.add(el);
+        out.push({ el, selector, index });
+      };
+      const list = SEL.toolMenuButton || [];
+      for (let i = 0; i < list.length; i++) {
+        for (const el of queryAllDeep(scope, list[i].sel)) {
+          add(el, list[i].sel, i);
+        }
+      }
+      walkElementsDeep(scope, (el) => {
+        if ((el.tagName || '').toLowerCase() !== 'button' || seen.has(el)) return;
+        if (!isVisible(el) && !isMenuItemDisplayed(el)) return;
+        if (!isComposerToolButton(el, scope)) return;
         const t = elementText(el);
         let icon = '';
         try {
-          const ic = el.querySelector('mat-icon');
+          const ic = el.querySelector('mat-icon, .google-symbols, .material-symbols-outlined');
           icon = ic ? ((ic.getAttribute('fonticon') || '') + ' ' + (ic.textContent || '')) : '';
         } catch { /* ignore */ }
-        if (/^\s*(\+|x|×)\s*$/i.test(t) || /추가|도구|업로드|\btools\b|\badd\b|\bplus\b|\bupload\b|닫기/i.test(t) || /\b(add|plus|close)(_\w+)?\b/i.test(icon) || el.getAttribute('aria-haspopup') === 'menu' || el.getAttribute('aria-expanded') === 'true') {
-          found = { el, selector: '(composer-area plus fallback)', index: -1 };
+        if (/^\s*(\+|x|×)\s*$/i.test(t) || /추가|도구|업로드|기능|\btools\b|\badd\b|\bplus\b|\bupload\b|닫기/i.test(t) || /\b(add|plus|close|handyman|tune|widgets|page_info|auto_awesome|apps)(_\w+)?\b/i.test(icon) || el.getAttribute('aria-haspopup') === 'menu' || el.getAttribute('aria-expanded') === 'true') {
+          add(el, '(composer-area plus fallback)', -1);
         }
       });
-      return found;
+      return out;
     }
 
-    function placeholderMode() {
+    function findToolMenuButton(area) {
+      if (!area) return null;
+      const direct = findDeep('toolMenuButton', area, (el) => isComposerToolButton(el, area));
+      if (direct) return direct;
+      const all = findAllToolMenuButtons(area);
+      return all[0] || null;
+    }
+
+    function expandComposerScope(area) {
+      let scope = area || findComposerArea();
+      if (!scope) return null;
+      let cur = scope.parentElement;
+      for (let i = 0; i < 3 && cur; i++) {
+        const tag = (cur.tagName || '').toUpperCase();
+        if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'CHAT-APP') break;
+        if (containsConversation(cur) || isInSidebar(cur)) break;
+        scope = cur;
+        cur = cur.parentElement;
+      }
+      return scope;
+    }
+
+    function placeholderMode(area) {
       const c = findComposer();
-      if (!c) return null;
-      const nodes = [c.el];
-      if (c.el.parentElement) nodes.push(c.el.parentElement);
-      try {
-        const wrap = c.el.closest('rich-textarea, .input-area, input-area, prompt-box');
-        if (wrap && !nodes.includes(wrap)) nodes.push(wrap);
-      } catch { /* ignore */ }
+      const scope = expandComposerScope(area || (c && findComposerArea(c.el)));
+      const nodes = [];
+      if (c && c.el) {
+        nodes.push(c.el);
+        if (c.el.parentElement) nodes.push(c.el.parentElement);
+        try {
+          const wrap = c.el.closest('rich-textarea, .input-area, input-area, prompt-box');
+          if (wrap && !nodes.includes(wrap)) nodes.push(wrap);
+        } catch { /* ignore */ }
+      }
+      if (scope) {
+        for (const el of queryAllDeep(scope, '[data-placeholder], [placeholder], [aria-placeholder], [aria-label], .ql-placeholder, [class*="placeholder"]')) {
+          if (!nodes.includes(el)) nodes.push(el);
+        }
+      }
       const bits = [];
       for (const n of nodes) {
-        if (!n || !n.getAttribute) continue;
-        bits.push(n.getAttribute('data-placeholder'), n.getAttribute('placeholder'), n.getAttribute('aria-label'), n.getAttribute('aria-placeholder'));
+        if (!n) continue;
+        if (n.getAttribute) {
+          bits.push(n.getAttribute('data-placeholder'), n.getAttribute('placeholder'), n.getAttribute('aria-label'), n.getAttribute('aria-placeholder'));
+        }
+        if (n.classList && (n.classList.contains('ql-placeholder') || /placeholder/i.test(n.className || ''))) {
+          bits.push(n.textContent || '');
+        }
       }
       const ph = bits.filter(Boolean).join(' ');
       for (const mode of ['video', 'image', 'music']) {
@@ -673,21 +728,25 @@
     }
 
     function readActiveToolChip(area) {
-      if (!area) return null;
+      const scope = expandComposerScope(area);
+      if (!scope) return null;
       const seen = new Set();
       const candidates = [];
       const list = SEL.toolChip || [];
       for (let i = 0; i < list.length; i++) {
-        for (const el of queryAllDeep(area, list[i].sel)) {
-          if (!isVisible(el) || !composedContains(area, el) || isInSidebar(el) || seen.has(el)) continue;
+        for (const el of queryAllDeep(scope, list[i].sel)) {
+          if (!isVisible(el) || !composedContains(scope, el) || isInSidebar(el) || seen.has(el)) continue;
           seen.add(el);
           candidates.push(el);
         }
       }
-      walkElementsDeep(area, (el) => {
+      walkElementsDeep(scope, (el) => {
         const tag = (el.tagName || '').toLowerCase();
         const role = el.getAttribute('role') || '';
-        if (tag !== 'button' && role !== 'button' && !((el.getAttribute('data-test-id') || '').includes('chip'))) return;
+        const cls = (el.className && typeof el.className === 'string' ? el.className : '').toLowerCase();
+        const tid = (el.getAttribute('data-test-id') || '').toLowerCase();
+        const isChipLike = tag === 'button' || role === 'button' || tag.includes('chip') || cls.includes('chip') || tid.includes('chip') || tag === 'span' || tag === 'div';
+        if (!isChipLike) return;
         if (!isVisible(el) || isInSidebar(el) || seen.has(el)) return;
         if (closestDeep(el, 'rich-textarea, [contenteditable="true"], [role="menu"], [role="dialog"]')) return;
         if (detectChipMode(el)) { seen.add(el); candidates.push(el); }
@@ -703,7 +762,7 @@
       const scope = area || findComposerArea();
       const chip = readActiveToolChip(scope);
       if (chip) return { mode: chip.mode, el: chip.el, via: 'chip' };
-      const ph = placeholderMode();
+      const ph = placeholderMode(scope);
       if (ph) return { mode: ph, el: null, via: 'placeholder' };
       return { mode: null, el: null, via: null };
     }
@@ -723,11 +782,12 @@
       return out;
     }
 
-    const MENU_OPEN_HINTS = /파일 업로드(?! ?메뉴)|Drive에서 파일|업로드 더보기|Google 검색|이미지 만들기|동영상 만들기|음악 만들기|Create (an?\s+)?(image|video|music|videos?)/i;
-    /** 동영상 등 도구가 요구하는 「새 채팅」 확인 창 (문구가 조금 달라도 인식: 시작하시겠습니까/시작하시겠어요/새 채팅에서 계속/새 채팅이 필요 등) */
-    const NEW_CHAT_DIALOG_RE = /(새|새로운)\s*채팅(을|를|이|에서|으로)?\s*(시작|열|계속|필요|만들|이동|전환)|이 도구를 (선택|사용)하면|start (a )?new chat|this tool will start a new chat|starts? a new chat|new chat (is )?required|continue in a new chat/i;
+    const MENU_OPEN_HINTS = /파일 업로드(?! ?메뉴)|^\s*파일\s*$|Drive에서 파일|^\s*Drive\s*$|업로드 더보기|도구 더보기|Google 검색|이미지\s*만들기|동영상\s*만들기|음악\s*만들기|Create (an?\s+)?(image|video|music|videos?)/i;
+    /** 동영상 등 도구가 요구하는 「새 채팅 / 새 대화」 확인 창 (문구가 조금 달라도 인식) */
+    const NEW_CHAT_DIALOG_RE = /(새|새로운)\s*(채팅|대화|대화상자)(을|를|이|에서|으로)?\s*(시작|열|계속|필요|만들|이동|전환)|이 도구를 (선택|사용)하면|동영상을 만들려면|start (a )?new (chat|conversation)|this tool will start a new|starts? a new (chat|conversation)|new (chat|conversation) (is )?required|continue in a new/i;
     /** 그 창의 확인 버튼 (취소·닫기는 절대 아님) */
-    const NEW_CHAT_CONFIRM_RE = /^(새 채팅|새로운 채팅|새 채팅 시작|새 채팅 시작하기|새 채팅 열기|새 채팅에서 계속|새 채팅으로 이동|시작|시작하기|계속|계속하기|확인|new chat|start new chat|start a new chat|start chat|continue|ok)$/i;
+    const NEW_CHAT_CONFIRM_RE = /^(새 채팅|새로운 채팅|새 채팅 시작|새 채팅 시작하기|새 채팅 열기|새 채팅에서 계속|새 채팅으로 이동|새 대화|새로운 대화|새 대화 시작|새 대화 시작하기|새 대화 열기|새 대화에서 계속|열기|시작|시작하기|계속|계속하기|확인|예|new chat|new conversation|start new chat|start a new chat|start chat|continue|open|ok|yes)$/i;
+    const NEW_CHAT_CANCEL_RE = /^(취소|닫기|아니요|돌아가기|cancel|close|no|back|dismiss)$/i;
 
     function scanClickable(pred) {
       const out = [];
@@ -812,7 +872,7 @@
       return raw.slice(0, 400);
     }
 
-    /** 「새 채팅을 시작하시겠습니까?」 확인 모달. 사이드바의 「새 채팅」은 절대 반환하지 않음 */
+    /** 「새 채팅 / 새 대화를 시작하시겠습니까?」 확인 모달. 사이드바의 「새 채팅」은 절대 반환하지 않음 */
     function findNewChatConfirmDialog() {
       const hosts = [
         ...queryAllDeep(doc, '[role="dialog"]'),
@@ -831,10 +891,17 @@
           ...queryAllDeep(dlg, 'button'),
           ...queryAllDeep(dlg, '[role="button"]')
         ];
+        const nonCancelBtns = [];
         for (const el of btns) {
           if (isInSidebar(el) || !isMenuItemDisplayed(el)) continue;
-          const labels = labelCandidates(el, 40);
+          const labels = labelCandidates(el, 60);
           if (labels.some((s) => NEW_CHAT_CONFIRM_RE.test(s))) { button = clickableTarget(el); break; }
+          if (labels.length && !labels.some((s) => NEW_CHAT_CANCEL_RE.test(s))) {
+            nonCancelBtns.push(clickableTarget(el));
+          }
+        }
+        if (!button && nonCancelBtns.length > 0) {
+          button = nonCancelBtns[nonCancelBtns.length - 1];
         }
         if (button) return { dialog: dlg, button };
       }
@@ -932,35 +999,90 @@
       return true;
     }
 
+    function findMoreToolsMenuItem() {
+      const MORE_RE = /^(도구\s*더보기|더보기|more\s*tools)$/i;
+      const found = scanClickable((labels) => labels.some((s) => MORE_RE.test(s)));
+      if (found.length) return clickableTarget(found[0]);
+      return null;
+    }
+
     async function selectToolMode(area, target) {
+      // 1) 기본 + / 도구 버튼으로 메뉴 열기
       const opened = await openToolMenu(area);
       if (!opened.ok) {
         closeToolMenu(area, { force: true });
         return opened;
       }
-      const item = findMenuItemForMode(target);
+      const stepWaitMs = Math.min(timing.toolModeWaitMs || 4000, 1200);
+      let item = findMenuItemForMode(target) || await waitFor(() => findMenuItemForMode(target), Math.min(stepWaitMs, 400));
+
+      // 2) 만약 열린 메뉴가 '파일 / Drive / 업로드 더보기'뿐인 파일 업로드 메뉴여서 목표 도구(동영상 만들기 등)가 없다면,
+      //    입력창 영역의 다른 후보 버튼(예: + 옆의 '도구' 버튼)이나 '도구 더보기' 항목을 차례로 눌러 목표 도구를 찾는다.
+      if (!item) {
+        const moreTools = findMoreToolsMenuItem();
+        if (moreTools) {
+          try { realClick(moreTools); } catch { /* ignore */ }
+          item = await waitFor(() => findMenuItemForMode(target), stepWaitMs);
+        }
+      }
+      if (!item) {
+        const buttons = findAllToolMenuButtons(area);
+        const primaryBtn = findToolMenuButton(area);
+        for (const candidateBtn of buttons) {
+          if (primaryBtn && candidateBtn.el === primaryBtn.el) continue;
+          try { realClick(candidateBtn.el); } catch { continue; }
+          item = await waitFor(() => findMenuItemForMode(target), stepWaitMs);
+          if (!item) {
+            const moreTools = findMoreToolsMenuItem();
+            if (moreTools) {
+              try { realClick(moreTools); } catch { /* ignore */ }
+              item = await waitFor(() => findMenuItemForMode(target), stepWaitMs);
+            }
+          }
+          if (item) break;
+        }
+      }
+
       if (!item) {
         const stats = menuSearchStats(target);
         const foreign = isForeignMenuOpen() && !hasOpenMenuHint();
         closeToolMenu(area, { force: true });
         return { ok: false, reason: foreign ? 'wrong_menu_opened' : 'item_not_found', stats };
       }
+      const conversationCountBefore = findAll('userQuery').els.length + findAll('modelResponse').els.length;
       try { realClick(item); } catch { closeToolMenu(area, { force: true }); return { ok: false, reason: 'item_click_failed' }; }
       let confirmClicked = false;
-      const ok = await waitFor(() => {
+      const selectionStartedAt = now();
+      let confirmClickedAt = 0;
+      const result = await waitFor(() => {
         const confirm = findNewChatConfirmDialog();
         if (confirm && confirm.button && !confirmClicked) {
           confirmClicked = true;
+          confirmClickedAt = now();
           try { realClick(confirm.button); } catch { /* ignore */ }
           return null;
         }
         const fresh = findComposerArea() || area;
+        if (confirmClicked && conversationCountBefore > 0) {
+          const conversationCount = findAll('userQuery').els.length + findAll('modelResponse').els.length;
+          if (conversationCount > 0) return null;
+        }
         if (readActiveToolMode(fresh).mode === target) return true;
+        const waitStartedAt = confirmClicked ? confirmClickedAt : selectionStartedAt;
+        const waitMs = confirmClicked ? timing.newChatWaitMs : timing.toolModeWaitMs;
+        if (now() - waitStartedAt >= waitMs) return { timedOut: true };
         return null;
-      }, timing.toolModeWaitMs || 8000);
+      }, timing.toolModeWaitMs + timing.newChatWaitMs);
       closeToolMenu(findComposerArea() || area);
-      if (ok) return { ok: true, newChat: confirmClicked };
-      return { ok: false, reason: confirmClicked ? 'chip_not_confirmed' : 'chip_not_confirmed', stats: menuSearchStats(target) };
+      const ok = result && !result.timedOut;
+      if (ok) {
+        if (confirmClicked) {
+          await sleep(Math.min(timing.pollMs || 250, 250));
+          return { ok: true, newChat: true };
+        }
+        return { ok: true, newChat: false };
+      }
+      return { ok: false, reason: confirmClicked ? 'new_chat_not_ready' : 'chip_not_confirmed', stats: menuSearchStats(target) };
     }
 
     function toolSelectFail(target, reason, stats) {
@@ -973,7 +1095,8 @@
         wrong_menu_opened: '`+` 대신 다른 메뉴(공유·내보내기 등)가 열려 닫았습니다',
         item_not_found: '`+` 메뉴는 열렸지만 `' + name + '` 항목을 찾지 못했습니다',
         item_click_failed: '`' + name + '` 항목을 클릭하지 못했습니다',
-        chip_not_confirmed: '`' + name + '`를 눌렀지만 도구 칩이 켜진 것을 확인하지 못했습니다'
+        chip_not_confirmed: '`' + name + '`를 눌렀지만 도구 칩이 켜진 것을 확인하지 못했습니다',
+        new_chat_not_ready: '새 대화 화면이 준비되지 않아 전송하지 않았습니다'
       };
       let detail = details[reason] || '';
       if (stats && (stats.menuItemCount != null || stats.labelMatches != null)) {
@@ -1014,7 +1137,9 @@
 
       const selected = await selectToolMode(findComposerArea() || area, target);
       const fresh = findComposerArea();
-      if (selected.ok && readActiveToolMode(fresh).mode === target) return { ok: true, mode: target, newChat: selected.newChat };
+      if (selected.ok && readActiveToolMode(fresh).mode === target) {
+        return { ok: true, mode: target, newChat: selected.newChat };
+      }
       if (target === 'image') return { ok: true, mode: null, soft: true, toolModeReason: selected.reason };
       return toolSelectFail(target, selected.reason, selected.stats);
     }
@@ -1249,13 +1374,15 @@
     /**
      * 전송. 결과 sendState: 'sent' | 'not_sent' | 'uncertain'.
      * 'not_sent'는 클릭 전에 멈춘 경우에만 사용합니다. 클릭 후 증거가 없으면 'uncertain'.
-     * 미디어 단계(video/image/music)는 전송 전에 입력창 + 메뉴에서 도구 모드를 맞춥니다.
+     * 이미지/음악은 도구 모드를 맞추지만, 동영상은 새 대화를 여는 메뉴를 건드리지 않고 현재 대화로 요청합니다.
      */
     async function submit(params) {
       const pre = preflight();
       if (!pre.ok) return pre;
-      const modeRes = await ensureToolMode(targetModeForStage(params && params.stage));
-      if (!modeRes.ok) return modeRes;
+      if (!(params && params.stage === 'video')) {
+        const modeRes = await ensureToolMode(targetModeForStage(params && params.stage));
+        if (!modeRes.ok) return modeRes;
+      }
       const composerHit = findComposer();
       if (!composerHit) return fail('NO_INPUT', 'Gemini 입력창을 찾지 못했습니다(셀렉터 미일치 가능).', true);
       if (normalize(composerText(composerHit.el))) return fail('COMPOSER_NOT_EMPTY', 'Gemini 입력창에 작성 중인 내용이 있어 덮어쓰지 않았습니다.', true);
@@ -1310,7 +1437,7 @@
     async function watch(ctx, onProgress) {
       const start = now();
       let lastText = null; let lastChange = now(); let stopSeen = false; let lastProgress = 0; let found = null;
-      for (;;) {
+      for (; ;) {
         await sleep(timing.pollMs);
         const t = now();
         if (detectBlocked()) return { ok: false, errorCode: 'BLOCKED', needsUser: true, message: '응답 대기 중 Google 보안 확인 화면이 나타났습니다.' };
@@ -1497,7 +1624,7 @@
       const start = now();
       const noImageIdleLimit = timing.noImageIdleMs || Math.max(timing.stableMs * 4, 800);
       let lastSig = null; let lastChange = now(); let stopSeen = false; let lastProgress = 0; let found = null;
-      for (;;) {
+      for (; ;) {
         await sleep(timing.pollMs);
         const t = now();
         if (detectBlocked()) return { ok: false, errorCode: 'BLOCKED', needsUser: true, message: '이미지 생성 대기 중 Google 보안 확인 화면이 나타났습니다.' };
@@ -1539,6 +1666,23 @@
         // 1) 이미지(또는 이미지 컨테이너)가 생성 완료되어 안정화된 경우
         if (!generating && (imgs.length > 0 || (hasContainer && dlBtnCandidate)) && stableFor >= timing.stableMs) {
           const picked = imgs[0] || null;
+          // autoClickDownload === false 모드(실제 Chrome 기본값): 자동 다운로드나 탭 새로고침으로 시간을 끌지 않고
+          // 즉시 생성 완료 알림을 보내 사용자가 Gemini에서 다운로드 버튼을 누르면 DOWNLOAD_EVENT로 자동 연결되게 함
+          if (!autoClickDownload) {
+            return {
+              ok: true,
+              text: ex.text,
+              codeBlocks: ex.codeBlocks,
+              isolation: loc.isolation,
+              imageUrl: picked ? picked.src : '',
+              mimeType: 'image/png',
+              imageMethod: 'user-download-notify',
+              imageSelector: picked ? picked.selector : 'imageContainer',
+              downloadClicked: false,
+              readyForUserDownload: true,
+              completion: { stopSeen, actions, stableMs: stableFor }
+            };
+          }
           const extracted = picked
             ? await extractImageData(picked.el, picked.src)
             : { imageDataUrl: undefined, imageUrl: '', mimeType: 'image/png', method: 'container-only' };
@@ -1564,16 +1708,37 @@
             };
           }
 
+          // autoClickDownload === false 모드(실제 Chrome 기본값): 자동 다운로드 클릭이나 탭 새로고침으로 시간을 끌지 않고
+          // 즉시 생성 완료 알림을 보내 사용자가 Gemini에서 다운로드 버튼을 누르면 DOWNLOAD_EVENT로 자동 연결되게 함
+          if (!autoClickDownload) {
+            return {
+              ok: true,
+              text: ex.text,
+              codeBlocks: ex.codeBlocks,
+              isolation: loc.isolation,
+              imageUrl: extracted.imageUrl,
+              mimeType: extracted.mimeType,
+              imageMethod: 'user-download-notify',
+              imageSelector: picked ? picked.selector : 'imageContainer',
+              downloadClicked: false,
+              readyForUserDownload: true,
+              completion: { stopSeen, actions, stableMs: stableFor }
+            };
+          }
+
           // 1-B) dataUrl 추출 실패(CORS 등) 또는 고해상도 대용량 → 다운로드 버튼을 찾아 클릭 시도
+          // 주의: 다운로드 버튼이 Chrome 다중 다운로드 차단 등으로 실패할 때를 대비해 추출된 fallbackImageDataUrl도 서비스 워커에 함께 전달
           if (dlBtn && dlBtn.el) {
             try {
-              dlBtn.el.click();
+              revealImageActions(loc.el, picked && picked.el);
+              realClick(dlBtn.el);
               return {
                 ok: true,
                 text: ex.text,
                 codeBlocks: ex.codeBlocks,
                 isolation: loc.isolation,
                 imageUrl: extracted.imageUrl,
+                ...(extracted.imageDataUrl ? { fallbackImageDataUrl: extracted.imageDataUrl } : {}),
                 mimeType: extracted.mimeType,
                 imageMethod: 'download-button',
                 imageSelector: picked ? picked.selector : 'imageContainer',
@@ -1773,7 +1938,7 @@
       const labelKo = kind === 'video' ? '동영상' : '배경음악';
       let lastSig = null; let lastChange = now(); let stopSeen = false; let lastProgress = 0; let found = null;
 
-      for (;;) {
+      for (; ;) {
         await sleep(timing.pollMs);
         const t = now();
         if (detectBlocked()) return { ok: false, errorCode: 'BLOCKED', needsUser: true, message: `${labelKo} 생성 대기 중 Google 보안 확인 화면이 나타났습니다.` };
@@ -1834,16 +1999,33 @@
             };
           }
 
+          if (!autoClickDownload) {
+            return {
+              ok: true,
+              text: ex.text,
+              codeBlocks: ex.codeBlocks,
+              isolation: loc.isolation,
+              mediaUrl: extracted.mediaUrl,
+              mimeType: extracted.mimeType,
+              mediaMethod: 'user-download-notify',
+              downloadClicked: false,
+              readyForUserDownload: true,
+              completion: { stopSeen, actions, stableMs: stableFor }
+            };
+          }
+
           // 1-B) 다운로드 버튼 클릭 시도 (chrome.downloads로 로컬 파일 경로 수신)
           if (dlBtn && dlBtn.el) {
             try {
-              dlBtn.el.click();
+              revealImageActions(loc.el, picked && picked.el);
+              realClick(dlBtn.el);
               return {
                 ok: true,
                 text: ex.text,
                 codeBlocks: ex.codeBlocks,
                 isolation: loc.isolation,
                 mediaUrl: extracted.mediaUrl,
+                ...(extracted.mediaDataUrl ? { fallbackMediaDataUrl: extracted.mediaDataUrl } : {}),
                 mimeType: extracted.mimeType,
                 mediaMethod: 'download-button',
                 downloadClicked: true,
@@ -1944,7 +2126,7 @@
       const timeoutMs = Number(p.timeoutMs) > 0 ? Number(p.timeoutMs) : (timing.recollectTimeoutMs || 20000);
       const start = now();
       let lastMissing = null;
-      for (;;) {
+      for (; ;) {
         const all = findAll('modelResponse').els;
         let candidates = [];
         let isolation = 'latest';
@@ -1971,7 +2153,17 @@
               return { ...base, imageDataUrl: extracted.imageDataUrl, imageMethod: extracted.method, downloadClicked: false };
             }
             if (dlBtn && dlBtn.el) {
-              try { dlBtn.el.click(); return { ...base, imageMethod: 'download-button', downloadClicked: true, downloadButtonSelector: dlBtn.selector }; } catch { /* 아래 */ }
+              try {
+                revealImageActions(el, picked && picked.el);
+                realClick(dlBtn.el);
+                return {
+                  ...base,
+                  ...(extracted.imageDataUrl ? { fallbackImageDataUrl: extracted.imageDataUrl } : {}),
+                  imageMethod: 'download-button',
+                  downloadClicked: true,
+                  downloadButtonSelector: dlBtn.selector
+                };
+              } catch { /* 아래 */ }
             }
             if (extracted.imageDataUrl) return { ...base, imageDataUrl: extracted.imageDataUrl, imageMethod: extracted.method, downloadClicked: false };
             lastMissing = { ...base, imageMethod: 'manual-needed', downloadClicked: false, downloadButtonMissing: true };
@@ -1987,7 +2179,17 @@
               return { ...base, mediaDataUrl: extracted.mediaDataUrl, mediaMethod: extracted.method, downloadClicked: false };
             }
             if (dlBtn && dlBtn.el) {
-              try { dlBtn.el.click(); return { ...base, mediaMethod: 'download-button', downloadClicked: true, downloadButtonSelector: dlBtn.selector }; } catch { /* 아래 */ }
+              try {
+                revealImageActions(el, picked && picked.el);
+                realClick(dlBtn.el);
+                return {
+                  ...base,
+                  ...(extracted.mediaDataUrl ? { fallbackMediaDataUrl: extracted.mediaDataUrl } : {}),
+                  mediaMethod: 'download-button',
+                  downloadClicked: true,
+                  downloadButtonSelector: dlBtn.selector
+                };
+              } catch { /* 아래 */ }
             }
             if (extracted.mediaDataUrl) return { ...base, mediaDataUrl: extracted.mediaDataUrl, mediaMethod: extracted.method, downloadClicked: false };
             lastMissing = { ...base, mediaMethod: 'manual-needed', downloadClicked: false, downloadButtonMissing: true };

@@ -188,6 +188,131 @@ export function orderScenesByMediaBatch(
     .map(({ scene }) => scene);
 }
 
+export interface MediaDisplayItem extends MediaBatchStep {
+  completed: boolean;
+  asset: MediaAsset | null;
+  referenceAsset?: MediaAsset | null;
+  scene?: Scene;
+}
+
+export interface MediaBatchCounts {
+  imageDone: number;
+  imageTotal: number;
+  referenceDone: number;
+  referenceTotal: number;
+  videoDone: number;
+  videoTotal: number;
+  musicDone: number;
+  musicTotal: number;
+}
+
+/**
+ * 화면 표시용 고정 순서 목록(완료 여부와 관계없이 항상 동일 순서 유지):
+ * 1단계(이미지/기준 이미지): 스토리보드 scenes[] 순서대로 S01 이미지, S02 이미지, S03 기준 이미지, ...
+ * 2단계(동영상): 스토리보드 scenes[] 순서대로 S03 동영상, S07 동영상, ...
+ * 3단계(배경음악): 배경음악
+ */
+export function buildFixedMediaDisplayOrder(p: StudioProject, opts: { music?: boolean } = {}): MediaDisplayItem[] {
+  const step1: MediaDisplayItem[] = [];
+  const step2: MediaDisplayItem[] = [];
+
+  for (const s of p.scenes) {
+    const cur = linkedAsset(p, s.assetId);
+    if (s.kind === 'image') {
+      const imgAsset = cur?.kind === 'image' ? cur : findSceneReferenceImage(p, s.id);
+      step1.push({
+        kind: 'image',
+        sceneId: s.id,
+        label: `${s.id} 이미지`,
+        completed: !!imgAsset,
+        asset: imgAsset || null,
+        scene: s
+      });
+    } else {
+      const refAsset = findSceneReferenceImage(p, s.id);
+      const vidAsset = cur?.kind === 'video' ? cur : null;
+      step1.push({
+        kind: 'reference',
+        sceneId: s.id,
+        label: `${s.id} 기준 이미지`,
+        completed: !!refAsset,
+        asset: refAsset || null,
+        referenceAsset: refAsset || null,
+        scene: s
+      });
+      step2.push({
+        kind: 'video',
+        sceneId: s.id,
+        label: `${s.id} 동영상`,
+        completed: !!vidAsset,
+        asset: vidAsset || null,
+        referenceAsset: refAsset || null,
+        scene: s
+      });
+    }
+  }
+
+  const out: MediaDisplayItem[] = [...step1, ...step2];
+  const hasBgmPrompt = !!getProjectBgmPrompt(p);
+  const audioAsset = p.assets.find(a => a.kind === 'audio') || null;
+  if (opts.music !== false && (hasBgmPrompt || audioAsset)) {
+    out.push({
+      kind: 'music',
+      label: '배경음악',
+      completed: !!audioAsset,
+      asset: audioAsset
+    });
+  }
+  return out;
+}
+
+/** 상단 단순 요약 수치 계산 (예: 이미지 4/5 완료 · 기준 이미지 2/2 완료 · 동영상 1/2 완료 · 배경음악 0/1 완료) */
+export function summarizeMediaCounts(p: StudioProject): MediaBatchCounts {
+  let imageDone = 0;
+  let imageTotal = 0;
+  let referenceDone = 0;
+  let referenceTotal = 0;
+  let videoDone = 0;
+  let videoTotal = 0;
+
+  for (const s of p.scenes) {
+    const cur = linkedAsset(p, s.assetId);
+    if (s.kind === 'image') {
+      imageTotal++;
+      const imgAsset = cur?.kind === 'image' ? cur : findSceneReferenceImage(p, s.id);
+      if (imgAsset) imageDone++;
+    } else {
+      referenceTotal++;
+      videoTotal++;
+      if (findSceneReferenceImage(p, s.id)) referenceDone++;
+      if (cur?.kind === 'video') videoDone++;
+    }
+  }
+
+  const hasBgm = !!getProjectBgmPrompt(p) || p.assets.some(a => a.kind === 'audio');
+  const musicTotal = hasBgm ? 1 : 0;
+  const musicDone = p.assets.some(a => a.kind === 'audio') ? 1 : 0;
+
+  return {
+    imageDone,
+    imageTotal,
+    referenceDone,
+    referenceTotal,
+    videoDone,
+    videoTotal,
+    musicDone,
+    musicTotal
+  };
+}
+
+/**
+ * UI 장면 카드 표시용 고정 순서:
+ * 완료 여부 때문에 장면 순서가 바뀌거나 완료된 항목이 뒤로 밀리지 않도록 스토리보드 `scenes[]` 순서를 그대로 반환한다.
+ */
+export function getFixedScenesForDisplay(p: StudioProject): StudioProject['scenes'] {
+  return [...p.scenes];
+}
+
 /** 계획 요약 (예: 「이미지 4 · 기준 이미지 2 → 동영상 2 → 배경음악」) */
 export function describeBatch(steps: MediaBatchStep[]): string {
   const n = (k: MediaBatchKind) => steps.filter(s => s.kind === k).length;

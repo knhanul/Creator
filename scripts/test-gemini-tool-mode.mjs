@@ -13,15 +13,15 @@ const html = readFileSync(join(root, 'fixtures/gemini-dom/gemini-like.html'), 'u
 const selectorsSrc = readFileSync(join(root, 'extension/gemini-selectors.js'), 'utf8');
 const domSrc = readFileSync(join(root, 'extension/gemini-dom.js'), 'utf8');
 
-const FAST = { pollMs: 15, sendEnableWaitMs: 300, sendConfirmTimeoutMs: 400, firstResponseTimeoutMs: 1500, stableMs: 120, maxWaitMs: 3000, progressThrottleMs: 30, toolModeWaitMs: 300 };
+const FAST = { pollMs: 15, sendEnableWaitMs: 300, sendConfirmTimeoutMs: 400, firstResponseTimeoutMs: 1500, stableMs: 120, maxWaitMs: 3000, progressThrottleMs: 30, toolModeWaitMs: 300, newChatWaitMs: 300 };
 const marker = '[GOMO 요청 testdummy12 · 이 줄은 답변에 쓰지 마세요]';
 
-function setup(simOpts = {}, extraHtml = html) {
+function setup(simOpts = {}, extraHtml = html, timing = FAST) {
   const dom = new JSDOM(extraHtml, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://gemini.google.com/app' });
   const win = dom.window;
   win.eval(selectorsSrc); win.eval(domSrc);
   const sim = simOpts === null ? null : installGeminiSimulator(win, { intro: '확인', ...simOpts });
-  const g = win.GomoGeminiDom.createGeminiDom({ doc: win.document, win, timing: FAST });
+  const g = win.GomoGeminiDom.createGeminiDom({ doc: win.document, win, timing });
   return { win, doc: win.document, g, sim };
 }
 
@@ -51,24 +51,24 @@ await test('진단: 입력창 + 버튼은 잡히고, 사이드바 이미지/+ �
   assert.equal(g.targetModeForStage('source'), null);
 });
 
-await test('일반 상태에서 video 요청 → + 클릭 → 동영상 만들기 클릭 → 동영상 칩 확인 후 전송', async () => {
+await test('video 요청은 도구 메뉴를 열지 않고 기존 대화에 프롬프트를 전송', async () => {
   const { g, sim, doc } = setup();
+  const history = doc.getElementById('chat-history');
+  history.innerHTML = '<user-query>이전 대화</user-query><model-response>기존 맥락</model-response>';
   const r = await g.submit({ prompt: '정원 산책 장면', marker, stage: 'video' });
   assert.equal(r.sendState, 'sent', r.message);
-  assert.ok(sim.plusClicks >= 1, '입력창 + 를 눌러야 함');
-  assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
-  assert.equal(sim.toolMode, 'video');
-  assert.equal(sim.sidebarClicks, 0, '사이드바를 누르면 안 됨');
+  assert.equal(sim.plusClicks, 0, '동영상 모드를 선택하면 새 대화가 열리므로 메뉴를 누르지 않음');
+  assert.deepEqual(sim.menuItemClicks, []);
+  assert.equal(sim.newChatConfirmClicks, 0);
   assert.equal(sim.clicks, 1);
   assert.ok(sim.sentTexts[0].includes('정원 산책 장면'));
-  const chip = doc.querySelector('[data-test-id="tool-chip"]');
-  assert.ok(chip, '동영상 칩이 붙어야 함');
-  assert.match(chip.getAttribute('aria-label') + chip.textContent, /동영상/);
-  assert.equal(g.readActiveToolMode().mode, 'video');
-  assert.match(doc.querySelector('rich-textarea [contenteditable]').getAttribute('data-placeholder'), /동영상/);
+  assert.equal(sim.sentTexts[0].includes('이전 대화'), false);
+  assert.equal(history.querySelectorAll('user-query').length, 2, '기존 대화에 새 질문이 이어져야 함');
+  assert.match(history.textContent, /기존 맥락/);
+  assert.equal(doc.querySelector('.new-chat-confirm, [data-test-id="confirm-new-chat"]'), null);
 });
 
-await test('이미 동영상 칩이 켜진 상태에서 video 재요청 → 메뉴를 다시 열지 않고 전송', async () => {
+await test('이미 동영상 칩이 켜져 있어도 video 요청은 현재 대화와 모드를 유지', async () => {
   const { g, sim } = setup({ initialToolMode: 'video' });
   assert.equal(g.readActiveToolMode().mode, 'video');
   const r = await g.submit({ prompt: '같은 장면 다시', marker, stage: 'video' });
@@ -77,7 +77,6 @@ await test('이미 동영상 칩이 켜진 상태에서 video 재요청 → 메�
   assert.deepEqual(sim.menuItemClicks, []);
   assert.equal(sim.toolMode, 'video');
   assert.equal(sim.clicks, 1);
-  assert.equal(sim.sidebarClicks, 0);
 });
 
 await test('동영상 칩이 켜진 상태에서 image 요청 → 동영상 칩 해제 → 이미지 만들기 선택 후 전송', async () => {
@@ -108,18 +107,15 @@ await test('동영상 칩이 켜진 상태에서 일반 텍스트(analysis/promp
   assert.equal(sim2.clicks, 1);
 });
 
-await test('video 요청에서 + 메뉴에 동영상 만들기가 없으면 not_sent로 안전 중단(프롬프트 미전송)', async () => {
+await test('video 요청은 동영상 메뉴가 없어도 현재 대화에 전송하고, 명시적 모드 선택은 실패 처리', async () => {
   const { g, sim, doc } = setup({ noVideoMenu: true });
   const r = await g.submit({ prompt: '영상을 만들어 주세요', marker, stage: 'video' });
-  assert.equal(r.sendState, 'not_sent');
-  assert.equal(r.errorCode, 'TOOL_MODE_SELECT_FAILED');
-  assert.equal(r.needsUser, true);
-  assert.equal(r.toolModeReason, 'item_not_found');
-  assert.match(r.message, /동영상 만들기/);
-  assert.match(r.message, /항목을 찾지/);
-  assert.equal(sim.clicks, 0);
-  assert.equal(sim.sentTexts.length, 0);
-  assert.equal(doc.querySelectorAll('user-query').length, 1, '새 질문이 올라가면 안 됨');
+  assert.equal(r.sendState, 'sent', r.message);
+  assert.equal(sim.clicks, 1);
+  assert.equal(sim.sentTexts.length, 1);
+  const mode = await g.ensureToolMode('video');
+  assert.equal(mode.ok, false, '명시적인 도구 선택은 실제 메뉴가 없으면 실패해야 함');
+  assert.equal(mode.toolModeReason, 'item_not_found');
   assert.equal((doc.querySelector('rich-textarea [contenteditable]').textContent || '').trim(), '');
   assert.equal(doc.querySelector('.cdk-overlay-pane, [role="menu"], .gemini-tools-panel, .custom-popup'), null, '실패 후에도 메뉴는 닫혀야 함');
 });
@@ -163,10 +159,10 @@ await test('image 요청인데 동영상 칩 해제에 실패하면 전송하지
 });
 
 
-await test('mat-icon 리가처(videocam)가 섞인 메뉴 항목도 매칭해 전송', async () => {
+await test('명시적 모드 선택은 mat-icon 리가처(videocam)가 섞인 메뉴 항목도 매칭', async () => {
   const { g, sim, doc } = setup();
-  const r = await g.submit({ prompt: '리가처 동영상', marker, stage: 'video' });
-  assert.equal(r.sendState, 'sent', r.message);
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, true, r.message);
   assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
   const sample = doc.createElement('button');
   sample.innerHTML = '<mat-icon>videocam</mat-icon><span>동영상 만들기</span>';
@@ -175,15 +171,15 @@ await test('mat-icon 리가처(videocam)가 섞인 메뉴 항목도 매칭해 �
   assert.equal(sim.sidebarClicks, 0);
 });
 
-await test('role=menuitem 없는 일반 팝업(사이드바/대화 본문 제외)에서도 동영상 만들기 폴백 매칭', async () => {
+await test('role=menuitem 없는 일반 팝업에서도 명시적 동영상 모드 선택을 찾음', async () => {
   const { g, sim, doc } = setup({ plainPopup: true, popupAriaHidden: true });
-  const r = await g.submit({ prompt: '폴백 동영상', marker, stage: 'video' });
-  assert.equal(r.sendState, 'sent', r.message);
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, true, r.message);
   assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
   assert.equal(sim.toolMode, 'video');
   assert.equal(sim.sidebarClicks, 0);
-  assert.equal(sim.clicks, 1);
-  assert.equal(doc.querySelector('.gemini-tools-panel, .custom-popup, [role="menu"]'), null, '전송 후 팝업은 닫혀야 함');
+  assert.equal(sim.clicks, 0);
+  assert.equal(doc.querySelector('.gemini-tools-panel, .custom-popup, [role="menu"]'), null, '선택 후 팝업은 닫혀야 함');
 });
 
 await test('칩에 mat-icon(movie)+동영상 라벨이 섞여 있어도 감지하고 텍스트 단계에서 해제', async () => {
@@ -202,32 +198,32 @@ await test('칩에 mat-icon(movie)+동영상 라벨이 섞여 있어도 감지�
 });
 
 
-await test('open Shadow DOM 안의 팝업 메뉴에서 동영상 만들기를 찾아 전송', async () => {
+await test('open Shadow DOM 안의 팝업 메뉴에서 명시적 동영상 모드 선택', async () => {
   const { g, sim, doc } = setup({ shadowPopup: true });
-  const r = await g.submit({ prompt: '쉐도우 동영상', marker, stage: 'video' });
-  assert.equal(r.sendState, 'sent', r.message);
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, true, r.message);
   assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
   assert.equal(sim.toolMode, 'video');
   assert.equal(sim.sidebarClicks, 0);
   const host = doc.getElementById('gomo-toolbox-host');
   assert.ok(host && host.shadowRoot, '메뉴는 open shadowRoot 안에 있어야 함');
-  assert.equal(sim.clicks, 1);
+  assert.equal(sim.clicks, 0);
 });
 
 await test('button/role=menuitem 없이 div>span 텍스트만 있는 메뉴 항목도 클릭', async () => {
   const { g, sim, doc } = setup({ divOnlyItems: true });
-  const r = await g.submit({ prompt: '디브 동영상', marker, stage: 'video' });
-  assert.equal(r.sendState, 'sent', r.message);
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, true, r.message);
   assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
   assert.equal(sim.toolMode, 'video');
   assert.equal(sim.sidebarClicks, 0);
   assert.equal(doc.querySelector('.gemini-tools-panel, [role="menu"]'), null);
 });
 
-await test('실패 시 Escape가 안 먹혀도 X로 바뀐 + 버튼을 눌러 메뉴를 닫음', async () => {
+await test('모드 선택 실패 시 Escape가 안 먹혀도 X로 바뀐 + 버튼을 눌러 메뉴를 닫음', async () => {
   const { g, sim, doc } = setup({ blankPopup: true, ignoreEscape: true });
-  const r = await g.submit({ prompt: '빈 메뉴', marker, stage: 'video' });
-  assert.equal(r.sendState, 'not_sent');
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, false);
   assert.equal(r.errorCode, 'TOOL_MODE_SELECT_FAILED');
   assert.equal(sim.clicks, 0);
   assert.equal(doc.querySelector('.blank-tool-shell'), null, '실패 후 빈 메뉴 껍데기가 남아 있으면 안 됨');
@@ -239,18 +235,43 @@ await test('실패 시 Escape가 안 먹혀도 X로 바뀐 + 버튼을 눌러 �
 await test('동영상 만들기 후 새 채팅 확인 다이얼로그의 새 채팅을 누르고, 사이드바 새 채팅은 누르지 않음', async () => {
   const { g, sim, doc } = setup({ newChatConfirm: true });
   assert.ok(doc.querySelector('[data-test-id="sidebar-new-chat"]'), '사이드바에 새 채팅 버튼이 있어야 함');
-  const r = await g.submit({ prompt: '새 채팅 동영상', marker, stage: 'video' });
-  assert.equal(r.sendState, 'sent', r.message);
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, true, r.message);
   assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
   assert.equal(sim.newChatConfirmClicks, 1);
   assert.equal(sim.sidebarNewChatClicks, 0, '사이드바 새 채팅을 누르면 안 됨');
   assert.equal(sim.sidebarClicks, 0);
   assert.equal(sim.toolMode, 'video');
-  assert.ok(sim.sentTexts[0].includes('새 채팅 동영상'));
+  assert.equal(sim.sentTexts.length, 0, '모드 선택 테스트에서는 프롬프트를 보내지 않음');
   assert.equal(doc.querySelector('[role="dialog"].new-chat-confirm, [data-test-id="confirm-new-chat"]'), null);
   assert.equal(g.readActiveToolMode().mode, 'video');
 });
 
+await test('명시적 동영상 모드 선택은 새 대화 전환이 끝날 때까지 기다림', async () => {
+  const { g, sim, doc } = setup({ newChatConfirm: true, newChatDelayMs: 180 });
+  const history = doc.getElementById('chat-history');
+  history.innerHTML = '<user-query>기존 요청</user-query><model-response>기존 답변</model-response>';
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, true, r.message);
+  assert.equal(sim.newChatConfirmClicks, 1);
+  assert.equal(history.querySelectorAll('user-query, model-response').length, 0, '모드가 준비되기 전에 완료로 처리하지 않음');
+  assert.equal(sim.sentTexts.length, 0);
+});
+
+await test('명시적 동영상 모드 선택은 새 채팅이 준비되지 않으면 실패 처리', async () => {
+  const { g, sim, doc } = setup(
+    { newChatConfirm: true, newChatDelayMs: 500 },
+    html,
+    { ...FAST, newChatWaitMs: 120 }
+  );
+  const r = await g.ensureToolMode('video');
+  assert.equal(r.ok, false);
+  assert.equal(r.errorCode, 'TOOL_MODE_SELECT_FAILED');
+  assert.equal(r.toolModeReason, 'new_chat_not_ready');
+  assert.equal(sim.clicks, 0);
+  assert.equal(sim.sentTexts.length, 0);
+  assert.equal((doc.querySelector('rich-textarea [contenteditable]').textContent || '').trim(), '');
+});
 
 // ── 회귀: 입력창 + 를 못 알아볼 때 이전 답변의 「공유 및 내보내기」(aria-haspopup=menu)를 + 로 오인하던 문제 ──
 // 실제 Gemini처럼 대화와 입력창이 같은 상위 요소 안에 있고, 입력 전에는 전송 버튼이 없으며, + 라벨이 「파일 업로드 메뉴 열기」인 모형
@@ -331,21 +352,22 @@ for (const stage of ['analysis', 'image']) {
 }
 
 
-// ── 회귀: 동영상 도구가 요구하는 「새 채팅」 확인 창의 문구가 조금 달라도 자동으로 확인 (취소는 절대 누르지 않음) ──
+// ── 회귀: 명시적 동영상 모드 선택에서 새 채팅 확인 문구가 달라도 취소 대신 확인을 누름 ──
 const NEW_CHAT_VARIANTS = [
   { name: '시작하시겠어요? / 새 채팅 시작', newChatTitle: '새 채팅을 시작하시겠어요?', newChatBody: '동영상을 만들려면 새 채팅이 필요합니다.', newChatConfirmLabel: '새 채팅 시작' },
   { name: '새 채팅에서 계속 / 계속', newChatTitle: '새 채팅에서 계속할까요?', newChatBody: '이 도구는 새 채팅에서 사용할 수 있습니다.', newChatConfirmLabel: '계속' },
   { name: '영문 Start a new chat? / Start new chat', newChatTitle: 'Start a new chat?', newChatBody: 'Creating videos starts a new chat.', newChatConfirmLabel: 'Start new chat', newChatCancelLabel: 'Cancel' }
 ];
 for (const v of NEW_CHAT_VARIANTS) {
-  await test(`회귀(새 채팅 확인 창: ${v.name}): 동영상 도구를 고르고 확인 창을 자동으로 넘겨 전송`, async () => {
+  await test(`회귀(새 채팅 확인 창: ${v.name}): 명시적 모드 선택은 확인만 누르고 프롬프트는 전송하지 않음`, async () => {
     const { g, sim } = setup({ newChatConfirm: true, ...v }, realisticHtml());
-    const r = await g.submit({ prompt: '양이 물가로 걸어감', marker, stage: 'video' });
-    assert.equal(r.sendState, 'sent', r.message);
+    const r = await g.ensureToolMode('video');
+    assert.equal(r.ok, true, r.message);
     assert.deepEqual(sim.menuItemClicks, ['동영상 만들기']);
     assert.equal(sim.newChatConfirmClicks, 1, '새 채팅 확인을 눌러야 함');
     assert.equal(sim.newChatCancelClicks || 0, 0, '취소는 누르면 안 됨');
     assert.equal(sim.toolMode, 'video');
+    assert.equal(sim.sentTexts.length, 0);
   });
 }
 

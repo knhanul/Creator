@@ -82,6 +82,9 @@ await test('makeVideoGenerationPrompt: hasReferenceImage면 첨부 이미지 애
   const p = projectWithScene();
   const plain = makeVideoGenerationPrompt(p, 'S01');
   assert.ok(plain.includes('Generate a short cinematic video'));
+  assert.ok(plain.includes('Create and render an actual playable video now in this current conversation'));
+  assert.ok(plain.includes('Do not reply with only a description, storyboard, JSON, or instructions.'));
+  assert.ok(plain.includes('Do not start a new chat.'));
   assert.equal(plain.includes('Animate the attached reference image'), false);
   const withRef = makeVideoGenerationPrompt(p, 'S01', { hasReferenceImage: true });
   assert.ok(withRef.includes('Animate the attached reference image into a short cinematic video'));

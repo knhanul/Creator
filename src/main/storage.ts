@@ -1,7 +1,7 @@
 import { app, dialog, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { access, cp, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, cp, copyFile, mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import type { AssetKind, Brief, RecentDownloadCandidate, ReferenceSheetRecord, StudioProject, ProjectSummary } from '../shared/types';
 import { isEmptyDraft, makeProject, mediaEpoch, summarize, toHandoff, toComposerDraft } from '../shared/workflow';
@@ -262,8 +262,19 @@ export async function listRecentDownloads(
     const lower = name.toLowerCase();
     const fromGeminiHint = /(gemini|generated|image_fx|veo|unnamed|download)/i.test(lower);
     const matchedSceneId = sceneId && lower.includes(sceneId) ? opts?.sceneId : undefined;
+    // 서버 Last-Modified 헤더(미국/UTC 시각) 때문에 mtimeMs가 실제 다운로드 시각보다 과거로 찍히는 경우를 방어하기 위해
+    // 로컬 디스크 생성/변경 시각(birthtimeMs, ctimeMs)과 비교해 가장 최신 로컬 시각을 사용한다.
+    const localTimeMs = Math.max(
+      Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0,
+      Number.isFinite(st.ctimeMs) ? st.ctimeMs : 0,
+      Number.isFinite(st.birthtimeMs) ? st.birthtimeMs : 0
+    ) || Date.now();
+    if (fromGeminiHint && Number.isFinite(st.mtimeMs) && localTimeMs - st.mtimeMs > 30 * 60 * 1000) {
+      const fixedDate = new Date(localTimeMs);
+      try { await utimes(fullPath, fixedDate, fixedDate); } catch { /* ignore read-only */ }
+    }
     // 최근 2시간 이내 파일 및 Gemini 힌트 파일에 가산점
-    const ageMin = Math.max(0, (Date.now() - st.mtimeMs) / 60000);
+    const ageMin = Math.max(0, (Date.now() - localTimeMs) / 60000);
     const score = (matchedSceneId ? 1000 : 0) + (fromGeminiHint ? 300 : 0) + Math.max(0, 240 - ageMin);
 
     candidates.push({
@@ -272,8 +283,8 @@ export async function listRecentDownloads(
       ext: ext.replace(/^\./, ''),
       kind,
       bytes: st.size,
-      mtimeMs: st.mtimeMs,
-      downloadedAt: new Date(st.mtimeMs).toISOString(),
+      mtimeMs: localTimeMs,
+      downloadedAt: new Date(localTimeMs).toISOString(),
       fromGeminiHint,
       matchedSceneId,
       score
@@ -283,16 +294,29 @@ export async function listRecentDownloads(
   candidates.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || b.mtimeMs - a.mtimeMs);
   const top = candidates.slice(0, opts?.limit ?? 12);
 
-  // 상위 이미지 후보(최대 8개, 5MB 이하)는 선택 편의를 위해 작은 dataUrl 썸네일을 첨부
+  // 상위 이미지 후보(최대 8개, 15MB 이하 — Gemini 고해상도 PNG 8~10MB 포함)는 선택 편의를 위해 작은 dataUrl 썸네일을 첨부
   for (let i = 0; i < Math.min(8, top.length); i++) {
     const c = top[i];
-    if (c.kind === 'image' && c.bytes <= 5 * 1024 * 1024) {
+    if (c.kind === 'image' && c.bytes <= 15 * 1024 * 1024) {
       try {
         const buf = await readFile(c.path);
         const sig = verifyMediaFileSignature(buf, 'image', c.path);
         if (sig.valid) {
-          const mime = sig.detectedMime || (c.ext === 'jpg' || c.ext === 'jpeg' ? 'image/jpeg' : c.ext === 'webp' ? 'image/webp' : 'image/png');
-          c.thumbnailDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+          let thumbUrl: string | undefined;
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            const { nativeImage } = require('electron') as typeof import('electron');
+            const img = nativeImage.createFromBuffer(buf);
+            if (!img.isEmpty()) {
+              const resized = img.resize({ width: 160 });
+              thumbUrl = resized.toDataURL();
+            }
+          } catch { /* non-electron test env fallback below */ }
+          if (!thumbUrl && c.bytes <= 10 * 1024 * 1024) {
+            const mime = sig.detectedMime || (c.ext === 'jpg' || c.ext === 'jpeg' ? 'image/jpeg' : c.ext === 'webp' ? 'image/webp' : 'image/png');
+            thumbUrl = `data:${mime};base64,${buf.toString('base64')}`;
+          }
+          if (thumbUrl) c.thumbnailDataUrl = thumbUrl;
         }
       } catch { /* ignore thumbnail read error */ }
     }
@@ -522,6 +546,9 @@ export async function saveGeneratedMediaAsset(
     if (!sig.valid) {
       throw new Error(`다운로드된 파일 시그니처 검증 실패: ${sig.reason}`);
     }
+    // Gemini 서버의 Last-Modified 헤더(미국/UTC 시각)가 다운로드 파일 mtime으로 기록된 경우 현재 우리나라 로컬 시각으로 갱신
+    const nowLocal = new Date();
+    try { await utimes(input.downloadPath, nowLocal, nowLocal); } catch { /* ignore */ }
     buffer = readBuf;
     const pathExt = extname(input.downloadPath).replace(/^\./, '').toLowerCase();
     if (ALLOWED_EXTS_BY_KIND[kind].includes(pathExt)) {

@@ -110,7 +110,7 @@ export interface VideoPromptOptions {
 /**
  * Phase 5 확장: 장면의 videoPrompt(+negativePrompt·화면비·공통 스타일 참조·기준 이미지)로 Gemini 웹 동영상 생성 요청문을 만든다.
  * 참고: Gemini 웹의 동영상 생성(Veo 등)은 계정 등급·지역·UI 변경에 따라 불안정하거나 제한될 수 있다.
- * 도구 선택 시 새 채팅으로 넘어가면 앞 대화 맥락이 사라지므로, 확정 화풍·일관성 정보와 공통 시각 참조 규칙을 함께 넣는다.
+ * 새 대화를 여는 도구 메뉴를 피하고 현재 대화에서 요청하므로, 프롬프트 자체에 작품·장면·참조 정보를 포함한다.
  */
 export function makeVideoGenerationPrompt(project: StudioProject, sceneId: string, opts?: VideoPromptOptions): string {
   const scene = project.scenes.find(s => s.id === sceneId);
@@ -142,6 +142,11 @@ export function makeVideoGenerationPrompt(project: StudioProject, sceneId: strin
   const sceneRefLabel = opts?.sceneReferenceName || `${scene.id}_image`;
 
   const lines: string[] = [];
+
+  lines.push(
+    'Create and render an actual playable video now in this current conversation using the available video-generation capability (such as Veo).',
+    'Do not reply with only a description, storyboard, JSON, or instructions. Do not start a new chat. If video generation is unavailable in this chat, say so plainly instead of claiming the video was created.'
+  );
 
   if (opts?.hasReferenceImage) {
     lines.push(
@@ -365,11 +370,11 @@ export const ERROR_GUIDE: Record<string, { cause: string; fix: string }> = {
   HOST_NOT_CONNECTED: { cause: 'Native Host가 앱에 연결되지 않았습니다.', fix: 'Chrome을 실행하고 확장 프로그램이 켜져 있는지 확인한 뒤, 환경 설정 → AI 연결 → 연결 상태 확인을 눌러 주세요. 필요하면 npm run native:register 로 다시 등록합니다.' },
   EXTENSION_NOT_CONNECTED: { cause: 'Chrome 확장 프로그램이 응답하지 않습니다.', fix: 'chrome://extensions 에서 GOMO Gemini Connector를 새로고침하고 Chrome을 재시작해 주세요.' },
   HOST_OUTDATED: { cause: 'Native Host가 이전 버전으로 실행 중입니다(버전 확인에 응답하지 않음). Gemini에 보내지 않았습니다.', fix: '① chrome://extensions 에서 GOMO Gemini Connector의 새로고침(↻)을 누르면 Host가 새 코드로 다시 시작됩니다. ② 그래도 같으면 저장소 폴더(git pull 한 곳)에서 SETUP_GEMINI.bat 을 실행하고 Chrome을 완전히 종료했다가 다시 켜 주세요. ③ 「다시 시도」를 누르세요.' },
-  EXTENSION_OUTDATED: { cause: 'Chrome이 GOMO Gemini Connector의 이전 서비스 워커 코드를 실행 중입니다(확장 카드의 버전과 다를 수 있음). Gemini에 입력·전송하지 않았습니다.', fix: '① chrome://extensions → GOMO Gemini Connector 「세부정보」의 소스 경로가 git pull 한 저장소의 extension 폴더(예: E:\Pjt\creator\extension)인지 확인 ② 카드의 ↻ 새로고침 → 버전 0.2.11 확인 → 「서비스 워커」 링크를 눌러 콘솔에 “GOMO background protocol 2 build 0.2.11 file gomo-sw.js”가 보이는지 확인 ③ 안 보이면 확장을 「삭제」한 뒤 「압축해제된 확장 프로그램을 로드합니다」로 같은 extension 폴더를 다시 로드(예전 ID 카드가 남아 있으면 제거). 필요하면 저장소 폴더에서 SETUP_GEMINI.bat 을 실행 ④ Chrome을 완전히 종료(트레이 아이콘까지)했다가 다시 켜고 Gemini 탭 열기 ⑤ 「다시 시도」. 그래도 같으면 「진단 정보」를 복사해 보내 주세요.' },
+  EXTENSION_OUTDATED: { cause: 'Chrome이 GOMO Gemini Connector의 이전 서비스 워커 코드를 실행 중입니다(확장 카드의 버전과 다를 수 있음). Gemini에 입력·전송하지 않았습니다.', fix: '① chrome://extensions → GOMO Gemini Connector 「세부정보」의 소스 경로가 git pull 한 저장소의 extension 폴더(예: E:\Pjt\creator\extension)인지 확인 ② 카드의 ↻ 새로고침 → 버전 0.2.13 확인 → 「서비스 워커」 링크를 눌러 콘솔에 “GOMO background protocol 2 build 0.2.13 file gomo-sw.js”가 보이는지 확인 ③ 안 보이면 확장을 「삭제」한 뒤 「압축해제된 확장 프로그램을 로드합니다」로 같은 extension 폴더를 다시 로드(예전 ID 카드가 남아 있으면 제거). 필요하면 저장소 폴더에서 SETUP_GEMINI.bat 을 실행 ④ Chrome을 완전히 종료(트레이 아이콘까지)했다가 다시 켜고 Gemini 탭 열기 ⑤ 「다시 시도」. 그래도 같으면 「진단 정보」를 복사해 보내 주세요.' },
   EXTENSION_NO_REPLY: { cause: 'Native Host는 최신이지만 Chrome 확장 프로그램이 상태 요청에 응답하지 않았습니다. Gemini에 보내지 않았습니다.', fix: 'Chrome을 완전히 종료(창을 모두 닫고, 작업 표시줄 오른쪽 트레이의 Chrome 아이콘도 종료)한 뒤 다시 켜고 Gemini 탭을 연 다음 「다시 시도」를 눌러 주세요. 계속되면 아래 「진단 정보」를 복사해 보내 주세요.' },
   CONTENT_OUTDATED: { cause: 'Gemini 탭에 이전 버전의 확장 스크립트가 남아 있습니다. Gemini에 보내지 않았습니다.', fix: 'Gemini 탭을 새로고침(F5)한 뒤 「다시 시도」를 눌러 주세요.' },
-  EXTENSION_OUTDATED_UNCERTAIN: { cause: '이전 버전 확장 프로그램이 요청을 처리해서 Gemini에 입력·전송되었는지 알 수 없습니다.', fix: 'Gemini 화면에서 이번 요청이 올라갔는지 직접 확인해 주세요. chrome://extensions 에서 확장을 새로고침(0.2.11)하고 Gemini 탭을 새로고침한 뒤, 올라갔으면 「응답 기다리기」, 없으면 「다시 보내기」를 누르세요. 앱은 자동으로 다시 보내지 않습니다.' },
-  BAD_REQUEST: { cause: '요청에 jobId/requestId/projectId가 빠져 있어 전송하지 않았습니다(앱·확장 버전 불일치).', fix: 'chrome://extensions 에서 확장을 새로고침(0.2.11)하고 Gemini 탭을 새로고침한 뒤, 앱도 최신으로 다시 빌드·재시작(npm run build)하고 「다시 시도」를 눌러 주세요.' },
+  EXTENSION_OUTDATED_UNCERTAIN: { cause: '이전 버전 확장 프로그램이 요청을 처리해서 Gemini에 입력·전송되었는지 알 수 없습니다.', fix: 'Gemini 화면에서 이번 요청이 올라갔는지 직접 확인해 주세요. chrome://extensions 에서 확장을 새로고침(0.2.13)하고 Gemini 탭을 새로고침한 뒤, 올라갔으면 「응답 기다리기」, 없으면 「다시 보내기」를 누르세요. 앱은 자동으로 다시 보내지 않습니다.' },
+  BAD_REQUEST: { cause: '요청에 jobId/requestId/projectId가 빠져 있어 전송하지 않았습니다(앱·확장 버전 불일치).', fix: 'chrome://extensions 에서 확장을 새로고침(0.2.13)하고 Gemini 탭을 새로고침한 뒤, 앱도 최신으로 다시 빌드·재시작(npm run build)하고 「다시 시도」를 눌러 주세요.' },
   NO_TAB: { cause: '열려 있는 Gemini 탭이 없습니다.', fix: 'Chrome에서 https://gemini.google.com 을 열고 로그인한 뒤 다시 시작해 주세요.' },
   NO_GEMINI_TAB: { cause: '열려 있는 Gemini 탭이 없습니다.', fix: 'Chrome에서 https://gemini.google.com 을 열고 로그인한 뒤 다시 시작해 주세요.' },
   NO_CONTENT_SCRIPT: { cause: 'Gemini 탭에 확장 스크립트가 아직 로드되지 않았습니다.', fix: 'Gemini 탭을 새로고침(F5)한 뒤 다시 시작해 주세요.' },
@@ -398,6 +403,7 @@ export const ERROR_GUIDE: Record<string, { cause: string; fix: string }> = {
   NEWER_ANALYSIS: { cause: '이 요청 이후 다른 기획 분석 결과가 이미 적용되어 있습니다.', fix: '덮어쓰려면 「이 결과 적용」을 누르세요. 그대로 두려면 닫으면 됩니다.' },
   PROJECT_NOT_FOUND: { cause: '요청한 작품을 찾을 수 없습니다(보관·삭제됨).', fix: '작품을 복원한 뒤 다시 요청해 주세요.' },
   SAVE_FAILED: { cause: '결과를 작품 파일에 저장하지 못했습니다.', fix: '작품을 다시 열고 「응답 다시 가져오기」 또는 「이 결과 적용」을 눌러 주세요.' },
+  READY_FOR_USER_DOWNLOAD: { cause: 'Gemini에서 생성이 완료되었습니다! Gemini 화면에서 다운로드 버튼을 누르면 자동으로 이 장면에 연결됩니다.', fix: '① Gemini 탭에서 다운로드 버튼 클릭(다운로드 즉시 자동 연결됨) ② 또는 「최근 다운로드에서 선택」으로 직접 연결' },
   NO_IMAGE_GENERATED: { cause: 'Gemini가 이미지를 생성하지 않고 텍스트로만 응답했습니다.', fix: '프롬프트가 이미지 생성 정책에 저촉되었거나 모델이 텍스트로만 답했을 수 있습니다. Gemini 탭의 응답을 확인하고 프롬프트를 다듬은 뒤 다시 시도하거나, 이미지가 있다면 다운로드 후 「미디어 가져오기」로 추가해 주세요.' },
   IMAGE_DETECT_FAILED: { cause: 'Gemini 응답이 완료되었으나 화면에서 생성된 이미지 요소를 자동으로 찾지 못했습니다(셀렉터 불일치 가능).', fix: '① Gemini에서 이미지 아래 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 연결 확인 → ④ 이어서 만들기' },
   IMAGE_NOT_DETECTED: { cause: 'Gemini 응답 블록에서 생성된 이미지를 자동으로 식별하지 못했습니다.', fix: '① Gemini에서 이미지가 생성되었는지 확인하고 다운로드 클릭 → ② 다운로드한 파일을 이 카드로 끌어놓기(또는 최근 다운로드 선택) → ③ 연결 확인 → ④ 이어서 만들기' },
